@@ -144,3 +144,21 @@
 - Issues found: KI-060, KI-061
 - Follow-up: user runs the live smoke steps
 - Cost: n/a
+
+### 2026-12-18 · backend-code-reviewer · T-051
+- Work: whole-repo design-quality review of `backend/app` (readability, reusability, architecture, OOP)
+- Files: none edited (read-only)
+- Deliverables: 25 ranked findings in the session report → board tasks T-052..T-055
+- Verification: static read only; ruff/pytest not run; graph index stale, findings checked against source. Main session re-checked 4 hard violations via grep/sed
+- Issues found: none filed as KI (design debt tracked as T-052..T-055)
+- Follow-up: backend-developer T-052 first
+- Cost: 123357 tokens / 17 tool uses / 57s
+
+### 2026-12-18 · frontend-code-reviewer · T-051
+- Work: whole-repo design-quality review of `frontend/src`
+- Files: none edited (read-only)
+- Deliverables: 20 ranked findings in the session report → board tasks T-056..T-058
+- Verification: static read only; build/lint not run
+- Issues found: none filed as KI. Finding #18 (Korean comment in `EditCollectionForm.tsx:51` "breaks English-only convention") not adopted: CLAUDE.md says comments are Korean
+- Follow-up: frontend-developer T-056 first
+- Cost: 80639 tokens / 6 tool uses / 33s
