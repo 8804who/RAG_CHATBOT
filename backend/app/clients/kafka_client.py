@@ -3,10 +3,27 @@ import logging
 from aiokafka import AIOKafkaProducer
 from aiokafka.admin import AIOKafkaAdminClient, NewTopic
 from aiokafka.errors import TopicAlreadyExistsError
+from aiokafka.record.default_records import DefaultRecordBatchBuilder
 
 from core.config import config
+from core.constants import KAFKA_MAX_REQUEST_SIZE_BYTES
 
 logger = logging.getLogger(__name__)
+
+
+def exceeds_max_request_size(key: str, value: bytes) -> bool:
+    """
+    메시지가 프로듀서 요청 크기 상한을 넘는지 판정(aiokafka send 내부 검사와 같은 계산)
+
+    Parameters:
+        key(str): 메시지 키
+        value(bytes): 직렬화된 메시지 본문
+
+    Returns:
+        bool: 상한 초과 여부
+    """
+    size = DefaultRecordBatchBuilder.estimate_size_in_bytes(key.encode(), value, [])
+    return size > KAFKA_MAX_REQUEST_SIZE_BYTES
 
 
 class KafkaProducerClient:
@@ -15,6 +32,7 @@ class KafkaProducerClient:
             bootstrap_servers=config.KAFKA_BOOTSTRAP_SERVERS,
             enable_idempotence=True,  # 중복 produce 방지
             acks="all",  # 모든 ISR 확인 후 성공 처리(내구성)
+            max_request_size=KAFKA_MAX_REQUEST_SIZE_BYTES,
         )
         self._started = False
 

@@ -37,3 +37,12 @@ class DocumentNotFoundError(AppException):
 
     status_code = status.HTTP_404_NOT_FOUND
     response_message = "해당 문서가 존재하지 않습니다"
+
+
+class DocumentTooLargeError(AppException):
+    """
+    직렬화한 업로드 이벤트가 Kafka 메시지 크기 상한을 넘는 경우
+    """
+
+    status_code = status.HTTP_422_UNPROCESSABLE_CONTENT
+    response_message = "문서 크기가 허용 한도를 초과했습니다"

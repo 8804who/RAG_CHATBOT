@@ -2,7 +2,7 @@ name: rag_chatbot_monitoring
 
 services:
   prometheus:
-    image: prom/prometheus:v3.5.0
+    image: prom/prometheus:v3.17.0
     container_name: prometheus
     restart: unless-stopped
     env_file:
@@ -28,7 +28,7 @@ services:
       - prometheus_data:/prometheus
 
   grafana:
-    image: grafana/grafana:12.0.0
+    image: grafana/grafana:12.4.17
     container_name: grafana
     restart: unless-stopped
     # admin 비밀번호는 docker.env 의 GF_SECURITY_ADMIN_PASSWORD 로 지정한다 (기본값 admin/admin).
@@ -44,7 +44,7 @@ services:
       - loki
 
   loki:
-    image: grafana/loki:3.6.7
+    image: grafana/loki:3.6.23
     container_name: loki
     restart: unless-stopped
     # 호스트 포트 없음. Grafana 는 loki:3100 으로 접근한다.
@@ -55,7 +55,7 @@ services:
       - loki_data:/loki
 
   alloy:
-    image: grafana/alloy:v1.12.2
+    image: grafana/alloy:v1.19.2
     container_name: alloy
     restart: unless-stopped
     # 도커 소켓을 읽어야 해서 root 로 실행한다. Docker Desktop 은 소켓 GID 를 맞출 수 없어 non-root 가 불가능하다.
@@ -72,7 +72,7 @@ services:
       - loki
 
   postgres-exporter:
-    image: quay.io/prometheuscommunity/postgres-exporter:v0.17.1
+    image: quay.io/prometheuscommunity/postgres-exporter:v0.21.1
     container_name: postgres-exporter
     restart: unless-stopped
     env_file:
@@ -88,7 +88,7 @@ services:
         exec /bin/postgres_exporter
 
   redis-exporter:
-    image: oliver006/redis_exporter:v1.67.0
+    image: oliver006/redis_exporter:v1.89.0
     container_name: redis-exporter
     restart: unless-stopped
     env_file:
@@ -97,7 +97,7 @@ services:
       REDIS_ADDR: redis://redis:6379
 
   kafka-exporter:
-    image: danielqsj/kafka-exporter:v1.9.0
+    image: danielqsj/kafka-exporter:v1.12.0
     container_name: kafka-exporter
     restart: unless-stopped
     # 컨슈머 그룹: parser-workers, embed-workers, index-workers
@@ -106,7 +106,7 @@ services:
       - --kafka.version=3.9.0
 
   cadvisor:
-    image: gcr.io/cadvisor/cadvisor:v0.52.1
+    image: gcr.io/cadvisor/cadvisor:v0.55.1
     container_name: cadvisor
     restart: unless-stopped
     privileged: true
@@ -118,7 +118,7 @@ services:
       - /var/lib/docker/:/var/lib/docker:ro
 
   node-exporter:
-    image: prom/node-exporter:v1.9.1
+    image: prom/node-exporter:v1.13.1
     container_name: node-exporter
     restart: unless-stopped
     # 호스트 포트 없음. macOS Docker Desktop 에서는 Mac 이 아니라 Linux VM 의 지표가 나온다.

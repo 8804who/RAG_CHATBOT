@@ -2,7 +2,7 @@ name: rag_chatbot_system
 
 services:
   postgres:
-    image: postgres:latest
+    image: postgres:18.7
     container_name: postgres
     restart: unless-stopped
     ports:
@@ -13,7 +13,7 @@ services:
       - postgres_data:/var/lib/postgresql
 
   redis:
-    image: redis:latest
+    image: redis:8.8.6
     container_name: redis
     restart: unless-stopped
     command: sh -c 'redis-server --requirepass "$$REDIS_PASSWORD"'
@@ -24,7 +24,7 @@ services:
     volumes:
       - redis_data:/data
   redis_insight:
-    image: redis/redisinsight:latest
+    image: redis/redisinsight:3.12.0
     container_name: redis_insight
     restart: unless-stopped
     ports:
@@ -32,7 +32,7 @@ services:
     volumes:
       - redis_insight_data:/data
   qdrant:
-    image: qdrant/qdrant:latest
+    image: qdrant/qdrant:v1.18.3
     container_name: qdrant
     restart: unless-stopped
     ports:
@@ -44,7 +44,7 @@ services:
       - qdrant_data:/qdrant/storage
 
   kafka:
-    image: apache/kafka:latest
+    image: apache/kafka:4.3.2
     container_name: kafka
     restart: unless-stopped
     ports:
@@ -68,7 +68,7 @@ services:
       - kafka_data:/var/lib/kafka/data
 
   kafka_ui:
-    image: provectuslabs/kafka-ui:latest
+    image: provectuslabs/kafka-ui:v0.7.2
     container_name: kafka_ui
     restart: unless-stopped
     ports:

@@ -1,4 +1,4 @@
-FROM ghcr.io/astral-sh/uv:python3.13-bookworm-slim
+FROM ghcr.io/astral-sh/uv:0.14.0-python3.13-trixie-slim
 
 # 런타임에 __pycache__ 를 쓸 수 없으므로(읽기 전용 앱 파일) 빌드 시 바이트코드를 미리 컴파일한다.
 # UV_COMPILE_BYTECODE 는 의존성만, 아래 compileall 은 앱 코드를 컴파일한다.

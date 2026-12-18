@@ -4,8 +4,9 @@ from uuid import uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from clients import KafkaProducerClient
+from clients import KafkaProducerClient, exceeds_max_request_size
 from core.constants import DOCUMENT_LOG_STATUS_FAILED, DOCUMENT_LOG_STATUS_SUCCESS
+from exceptions.document import DocumentTooLargeError
 from exceptions.vector_db import CollectionNotFoundError
 from models import DocumentOperation, DocumentProgressStatus
 from repositories import (
@@ -67,6 +68,7 @@ class DocumentService:
 
         Raises:
             CollectionNotFoundError: 컬렉션(임베딩 매핑)이 없을 때. 레코드·발행 없음
+            DocumentTooLargeError: 발행 이벤트가 Kafka 요청 상한을 넘을 때. 레코드·발행 없음
         """
         meta = await self._collection_meta_repository.get_collection_metadata(
             db, collection_name
@@ -79,15 +81,6 @@ class DocumentService:
             )
 
         document_id = uuid4().hex
-        record = await self._document_status_repository.create(
-            db,
-            document_id=document_id,
-            collection_name=collection_name,
-            filename=filename,
-            requester_id=requester_id,
-            requester_email=requester_email,
-        )
-
         event = DocumentUploadedEvent(
             document_id=document_id,
             collection_name=collection_name,
@@ -96,9 +89,37 @@ class DocumentService:
             requester_id=requester_id,
             requester_email=requester_email,
         )
-        await self._kafka_producer.publish(
-            TOPIC_DOCUMENTS_UPLOADED, key=document_id, value=event.to_bytes()
+        value = event.to_bytes()
+        # 글자 수 상한을 통과해도 제어 문자는 JSON 이스케이프로 글자당 6바이트가 되므로
+        # 상태 레코드를 만들기 전에 실제 발행 크기로 한 번 더 막는다(KI-130).
+        if exceeds_max_request_size(document_id, value):
+            raise DocumentTooLargeError(
+                message=DocumentTooLargeError.response_message,
+                code_path="document_service-accept_upload-error",
+            )
+
+        record = await self._document_status_repository.create(
+            db,
+            document_id=document_id,
+            collection_name=collection_name,
+            filename=filename,
+            requester_id=requester_id,
+            requester_email=requester_email,
         )
+        try:
+            await self._kafka_producer.publish(
+                TOPIC_DOCUMENTS_UPLOADED, key=document_id, value=value
+            )
+        except Exception:
+            # 발행되지 않은 요청의 pending 레코드가 남지 않도록 정리한다(KI-131).
+            logger.exception(
+                "업로드 접수 실패: collection=%s, filename=%s, document_id=%s",
+                collection_name,
+                filename,
+                document_id,
+            )
+            await self._document_status_repository.delete(db, document_id)
+            raise
         logger.info(
             "업로드 접수: collection=%s, filename=%s, document_id=%s, requester=%s",
             collection_name,

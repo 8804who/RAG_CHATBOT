@@ -142,3 +142,91 @@ def test_lifespan_failed_with_one_close_error(lifespan_mocks):
     lifespan_mocks["qdrant"].close.assert_awaited_once()
     lifespan_mocks["redis"].close.assert_awaited_once()
     lifespan_mocks["kafka"].close.assert_awaited_once()
+
+
+def _login_set_cookie() -> str:
+    """구글 메타데이터 조회만 대역으로 바꾸고 로그인 시작 → oauth_state Set-Cookie 헤더 반환."""
+    from unittest.mock import AsyncMock, patch
+
+    from core.oauth import oauth
+
+    metadata = {
+        "authorization_endpoint": "https://accounts.google.com/o/oauth2/v2/auth"
+    }
+    with patch.object(
+        oauth.google, "load_server_metadata", AsyncMock(return_value=metadata)
+    ):
+        response = TestClient(app).get(
+            "/api/v1/auth/google/login", follow_redirects=False
+        )
+    assert response.status_code == 302
+    return response.headers["set-cookie"]
+
+
+def test_google_oauth_login_success_with_short_lived_state_cookie():
+    """
+    OAuth state 쿠키 수명(성공) - 로그인 시작 시 10분짜리 oauth_state 쿠키
+
+    입력 데이터
+        - GET /api/v1/auth/google/login (구글 메타데이터 조회만 대역)
+
+    예상 출력 데이터
+        - 302, Set-Cookie: oauth_state=...; Max-Age=600 (기본 14일 아님)
+    """
+    set_cookie = _login_set_cookie()
+
+    assert set_cookie.startswith("oauth_state=")
+    assert "Max-Age=600" in set_cookie
+    assert "httponly" in set_cookie.lower()
+
+
+def test_api_docs_success_with_default_enabled():
+    """
+    API 문서 노출(성공) - 기본 설정(API_DOCS_ENABLED=True)
+
+    입력 데이터
+        - GET /docs, /redoc, /openapi.json
+
+    예상 출력 데이터
+        - 모두 200(개발 기본 동작 유지)
+    """
+    client = TestClient(app)
+
+    for path in ("/docs", "/redoc", "/openapi.json"):
+        assert client.get(path).status_code == 200
+
+
+def test_api_docs_failed_with_docs_disabled():
+    """
+    API 문서 노출(실패) - API_DOCS_ENABLED=false로 기동
+
+    입력 데이터
+        - 환경변수 API_DOCS_ENABLED=false로 앱을 새 프로세스에서 임포트
+        - GET /docs, /redoc, /openapi.json
+
+    예상 출력 데이터
+        - 모두 404, /health는 200 그대로
+    """
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    # 앱 인스턴스는 임포트 시점에 설정을 읽으므로 별도 프로세스에서 확인한다.
+    script = (
+        "from fastapi.testclient import TestClient\n"
+        "from main import app\n"
+        "c = TestClient(app)\n"
+        "print([c.get(p).status_code for p in "
+        "('/docs', '/redoc', '/openapi.json', '/health')])\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=Path(__file__).resolve().parents[1] / "app",
+        env={**os.environ, "API_DOCS_ENABLED": "false"},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    assert result.stdout.strip().splitlines()[-1] == "[404, 404, 404, 200]"

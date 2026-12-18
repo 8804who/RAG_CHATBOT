@@ -324,3 +324,46 @@ Verdict: PASS. Code read only; build/lint by PM.
 - F2 closed: `Markdown.tsx:17-21` `ol` passes `start`; `ul`/`li` unchanged.
 - Accepted-note closed: `Markdown.tsx:26` `img` renders alt text only, so no external image load (tracking-pixel path gone).
 - F3 deliberately skipped (nit, no change needed). No new findings.
+### CR-004 · 2026-11-14 · frontend-code-reviewer · T-014 (reviews T-012)
+- Reviewed: `frontend/Dockerfile`, `frontend/nginx.conf`, `frontend/.dockerignore` (+ references: `frontend/vite.config.ts`, `src/lib/config.ts`, `src/lib/api/client.ts`, `backend/app/api/v1/endpoints/documents.py`, `schemes/requests.py`, `main.py`)
+- Verdict: PASS_WITH_NOTES
+- Verification: careful reading and static reasoning only. With the Docker daemon down, `docker build`, `nginx -t`, image tag existence checks, and a real start were not run. The developer's `npm run build` pass was not re-run (no src change).
+
+| # | Severity | Location | Problem | Requested fix | Confidence | Handling |
+|---|---|---|---|---|---|---|
+| 1 | Major | `nginx.conf:8` | `proxy_pass http://api:8000;` (literal host) resolves DNS once at nginx startup. (a) If `api` isn't on the network yet, nginx fails to start with `host not found in upstream`; (b) if only the `api` container restarts/recreates and its IP changes, nginx keeps the old IP and returns 502 until nginx restarts. `depends_on` only partly mitigates (a) (start order). | Use Docker's embedded DNS: `resolver 127.0.0.11 valid=10s;` + `set $api http://api:8000; proxy_pass $api;` (with a variable no URI part is appended, so `/api/...` passes through). Or accept (a) with compose `restart: unless-stopped`. | confirmed (nginx behavior, not run) | KI-018 |
+| 2 | Minor | `nginx.conf:17` | `client_max_body_size 50m` has no basis. Backend upload is not multipart but a JSON body `IngestDocumentRequest{filename<=255, content: str}`; `content` has no `max_length` and uvicorn/FastAPI have no body-size limit either (`UploadFile`, 413 handling: 0 grep hits). So the nginx value is the only cap. No consistency conflict (the backend is more lenient), but 50m of JSON text affects the number of chunks to embed, memory, and Kafka message size. Over the limit nginx returns an HTML 413, and the frontend `apiFetch` may fail to parse it as a JSON error. | Value can stay (local). Set a backend `content` `max_length`/size policy and match nginx to it (`backend-developer`). Optionally an `error_page 413` JSON response. | confirmed (from backend code) | KI-019 |
+| 3 | Minor | `nginx.conf` overall | No `gzip`. The image's default `nginx.conf` has `#gzip on;` commented out, so JS/CSS are served uncompressed. | `gzip on; gzip_types text/css application/javascript application/json image/svg+xml;` (server block) | plausible (from memory of the image default, not run) | open |
+| 4 | Minor | `nginx.conf:9-12` | No `X-Forwarded-Host`. No impact today: Host is kept as `$http_host` (:5173) and the OAuth callback goes straight to 8000. If the backend starts building absolute URLs from `request.url`, it sees `localhost:5173` rather than `api:8000` because Host is preserved, so still fine. `proxy_read_timeout 300s` is enough for a non-streaming 30–60s chat (generous but harmless). | No action. Add proxy headers when needed. | confirmed | open |
+| 5 | Minor | `Dockerfile:10-13` | No `HEALTHCHECK`; `Dockerfile`/`nginx.conf`/`.dockerignore` aren't in the build-context exclude list (only causes cache invalidation, not secrets). | `HEALTHCHECK CMD wget -qO- http://127.0.0.1:8080/ || exit 1` (optional). | confirmed | open |
+
+Checked and fine (with reasons):
+- Non-root correctness: `nginx-unprivileged` runs as uid 101 with pid and `client_body/proxy/fastcgi` temp paths under `/tmp`, so they're writable, and 8080 is unprivileged. The `COPY`'d `default.conf` and `dist` are root-owned 644/755, readable by uid 101 with no writes needed. Temp files for 50m uploads also go to `/tmp`. The image default already includes `conf.d/*.conf`, so overwriting `default.conf` works.
+- `/metrics` not exposed: nginx handles only `/api/`, `/assets/`, `/index.html`, `/`; `/metrics` falls back to the SPA `index.html` (200) and isn't proxied to the backend. Note: if T-015 put `/metrics` under `/api` (`/api/metrics`) it would be exposed, so keep it at root `/metrics`.
+- Caching: `/assets/` is immutable for 1 year (safe for Vite's hashed files; missing ones `=404`). The SPA fallback's internal redirect `try_files ... /index.html` also matches `location = /index.html`, so `no-cache` applies to every deep-link response. No server-level `add_header`, so no header-inheritance conflicts between locations.
+- Proxy headers: `Host $http_host` keeps `:5173`; `X-Forwarded-For/Proto` are correct. Session cookies aren't port-scoped, so a cookie set on 8000 is also sent from the 5173 origin (same as the vite proxy). `http_version 1.1` is set and the `Connection` header defaults to `close`, so it works without keepalive (functionally harmless).
+- `.dockerignore`: excluding `.env*`, `*.local`, `node_modules`, `dist`, `.git` keeps secrets and host dependencies out of the build context and image (the final image copies only `dist`, multi-stage). There's no `.env` in `frontend/`. Caveat: `VITE_*` values are baked into the bundle, so an allowed `.env` would expose them; since it's excluded, `API_BASE=''` (same origin), as intended.
+- Latent: `USE_MOCKS` in `src/lib/config.ts` is `true` when `VITE_USE_MOCKS` is unset, but nothing in `src` references it (grep), so no effect. If a mock branch returns, the Dockerfile needs `ARG VITE_USE_MOCKS=false`.
+
+Not reviewed: real build, start, and proxy round-trip (daemon down); existence of the `node:24.8.0-alpine` / `nginx-unprivileged:1.28.0-alpine` tags; the compose service (not written yet, out of scope). Suggested smoke after the daemon is back: `docker build frontend`, `docker run --rm --entrypoint nginx <img> -t` (reproduces #1 without api), `docker exec <c> id` (uid 101), and check `curl -i localhost:5173/metrics` returns `text/html`.
+- Re-review: not needed (#1 recommended for `frontend-developer` when the compose service is written)
+
+### CR-008 · 2026-11-14 · frontend-code-reviewer · T-023 (reviews T-021, KI-018 fix)
+- Reviewed: `frontend/nginx.conf:8-12` (`resolver 127.0.0.11 valid=10s ipv6=off;` + `set $api_upstream http://api:8000;` + `proxy_pass $api_upstream$request_uri;`)
+- Verdict: PASS_WITH_NOTES
+- Verification: static review only. `nginx -t` / runtime not run (Docker daemon down); the developer's `npm run build` pass is cited as is.
+
+Checked and fine:
+- URI passing: a `proxy_pass` with a variable does no location-prefix substitution, so `$request_uri` (the original raw path+query, before decoding/normalization) passes through. The old `proxy_pass http://api:8000;` (no URI part) also passed the original URI, so keeping the `/api/...` prefix and preserving encoding behave the same (the backend is still mounted under `/api`).
+- `Host $http_host`: no impact. The default `proxy_redirect` doesn't apply with a variable `proxy_pass`, but Host is the client's value, so backend redirects don't expose `api:8000` — there was nothing to rewrite before either.
+- keepalive: `proxy_http_version 1.1` without `Connection ""` or an upstream block, so upstream connections closed per request before too. Nothing changed with the variable (small impact given 30–60s chats).
+- resolver: 127.0.0.11 works only on user-defined compose networks, but the container always runs in compose, so acceptable. `ipv6=off` avoids needless AAAA lookups. `valid=10s` is a reasonable balance between following a recreated IP and DNS load (the default is the response TTL, which Docker keeps very short).
+- Effect: nginx starts without `api` (resolution at request time) and follows a recreated `api`'s new IP within about 10s. KI-018 resolved.
+
+| # | Severity | Location | Problem | Requested fix | Confidence | Handling |
+|---|---|---|---|---|---|---|
+| 1 | Minor | `frontend/nginx.conf:9` | With `api` missing or DNS failing, requests get 502 at request time (instead of a startup failure). Intended, but the problem doesn't surface until the first request | No action; compose `depends_on`/healthcheck can complement | plausible | open (accepted) |
+
+Not reviewed: `nginx -t` syntax check, proxy recovery after a real `api` recreate, a round-trip with a query string. Suggested smoke after the daemon is back: `docker run --rm --entrypoint nginx <img> -t` (passes without api), `curl -i 'localhost:5173/api/<path>?q=a%20b'` to confirm the query is preserved, `docker compose up -d --force-recreate api` then 200 again within 10s.
+- Re-review: not needed
+
