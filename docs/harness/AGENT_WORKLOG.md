@@ -190,3 +190,12 @@
 - Issues found: e5-large (2.1 GB) loaded at import in api/worker/pytest (cold start ~2 min) — not changed; dev DB e5 collections slow unpinned chats locally
 - Follow-up: commit + push to get a real GitHub CI run (T-062)
 - Cost: n/a (main session); subagents: T-062 111017 tokens / 31 tool uses / 276s; T-063 315144 / 74 / 894s; T-065 97266 / 18 / 117s; CR-023 97092 / 21 / 150s
+
+### 2026-12-18 · pm (main session) · T-062, T-066
+- Work: CI on GitHub for PR #24; diagnosed run 1 (routed tool raised on unknown collection on the empty CI catalog) and run 2 (bake needs backend/app/.env); delegated T-066 + review CR-024; fixed the bake .env directly
+- Files: `.github/workflows/ci.yml`, `docs/harness/TASK_BOARD.md`
+- Deliverables: commits 3771e9f, bd9bbd7
+- Verification: GitHub run 50314473953 all green (lint 28s, pytest 20s, e2e 5m24s, 79 passed, 0 flaky); local pytest 259 passed, ruff clean, actionlint clean
+- Issues found: CR-024 F1 (first e5 query waits ~66s after restart) → T-067
+- Follow-up: T-067 backend warm-up
+- Cost: n/a (main session); T-066 172175 tokens / 70 tool uses / 1574s; CR-024 81053 / 14 / 96s
