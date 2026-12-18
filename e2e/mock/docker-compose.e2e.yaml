@@ -1,0 +1,52 @@
+# UI E2E 스택 override: 실제 비밀값 없이 api/ingest-worker를 mock-llm에 붙인다.
+# 사용법은 e2e/mock/mock_llm.py 독스트링 참고. 경로는 첫 번째 -f 파일(저장소 루트) 기준이다.
+#
+# Postgres/Redis 계정은 system-docker-compose.yaml과 같은 docker.env에서 읽는다
+# (CI에서는 이 파일을 더미 값으로 만들어야 한다). 아래 environment가 env_file보다 우선한다.
+# env_file은 !override(Compose 2.24+)로 기본 파일의 backend/app/.env 항목을 통째로 대체한다.
+# 그래서 e2e는 .env 없이도 뜨고, 기본 service 파일은 .env 누락 시 그대로 에러를 낸다.
+
+x-e2e-env: &e2e-env
+  POSTGRES_PORT: "5432"
+  GOOGLE_CLIENT_ID: dummy
+  GOOGLE_CLIENT_SECRET: dummy
+  SESSION_SECRET: dummy-e2e
+  OPENAI_API_KEY: sk-mock
+  OPENAI_BASE_URL: http://mock-llm:9100/v1
+  LANGFUSE_PUBLIC_KEY: ""
+  LANGFUSE_SECRET_KEY: ""
+  TAVILY_API_KEY: ""
+  INGEST_MAX_RETRIES: "1"
+  # docker.env는 Qdrant 서버용 이름(QDRANT__SERVICE__API_KEY)만 갖고 있어 앱이 읽는
+  # QDRANT_API_KEY로 옮겨 준다. 보간은 `--env-file docker.env`로 실행해야 채워진다.
+  QDRANT_API_KEY: ${QDRANT__SERVICE__API_KEY:-}
+
+x-e2e-backend: &e2e-backend
+  env_file: !override
+    - path: docker.env
+      required: false
+  environment: *e2e-env
+  depends_on:
+    mock-llm:
+      condition: service_healthy
+
+services:
+  mock-llm:
+    build:
+      context: ./e2e/mock
+    image: rag_chatbot_e2e_mock_llm
+    container_name: mock-llm
+    # e2e/src/global-setup.ts 사전 점검이 호스트에서 :9100/openapi.json을 호출한다.
+    ports:
+      - "127.0.0.1:9100:9100"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9100/openapi.json', timeout=2)"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  api:
+    <<: *e2e-backend
+
+  ingest-worker:
+    <<: *e2e-backend

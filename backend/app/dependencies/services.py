@@ -107,6 +107,7 @@ def get_chat_orchestrator() -> AgentChatOrchestrator:
 def get_document_service() -> DocumentService:
     return DocumentService(
         qdrant_repository=get_qdrant_repository(),
+        collection_meta_repository=get_collection_meta_repository(),
         kafka_producer=get_kafka_producer(),
         document_status_repository=get_document_status_repository(),
         log_repository=get_log_repository(),

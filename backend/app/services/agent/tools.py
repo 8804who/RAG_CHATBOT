@@ -9,6 +9,8 @@ from simpleeval import simple_eval
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from core.config import config
+from exceptions.document import CollectionMetaNotFoundError
+from exceptions.vector_db import CollectionNotFoundError
 from repositories import CollectionMetadataRepository
 from services.retrieval import RetrievalService
 from services.usage import UsageStatsService
@@ -23,6 +25,11 @@ _SNIPPET_LENGTH = 300
 _ARXIV_API_URL = "http://export.arxiv.org/api/query"
 _ARXIV_MAX_RESULTS = 5
 _ATOM_NS = "{http://www.w3.org/2005/Atom}"
+# 검색 도구가 모델에 돌려주는 오류 문구(예외로 올리면 ToolNode가 턴 전체를 실패시킨다).
+_UNKNOWN_COLLECTION_MESSAGE = "검색 실패: '{name}' 컬렉션이 없습니다. {hint}"
+_VALID_COLLECTIONS_HINT = "collection_name은 다음 중 하나여야 합니다: {names}"
+_NO_COLLECTIONS_HINT = "검색할 수 있는 컬렉션이 없습니다"
+_DELETED_COLLECTION_MESSAGE = "검색 실패: '{name}' 컬렉션이 삭제되었습니다"
 
 
 def _chunks_to_json(chunks, collection_name: str) -> str:
@@ -93,10 +100,31 @@ async def build_retrieval_tool(
         "collection_name은 반드시 다음 중 하나여야 한다:\n" + catalog_lines
     )
 
+    known_names = [meta.collection_name for meta in metas]
+    if known_names:
+        unknown_hint = _VALID_COLLECTIONS_HINT.format(names=", ".join(known_names))
+    else:
+        unknown_hint = _NO_COLLECTIONS_HINT
+
     @tool(RETRIEVAL_TOOL_NAME, description=description)
     async def search_documents_routed(collection_name: str, query: str) -> str:
-        async with session_factory() as db:
-            chunks = await retrieval_service.retrieve(db, collection_name, query)
+        # 모델이 카탈로그에 없는 이름(빈 문자열·환각)을 고르거나 대화 중 컬렉션이
+        # 삭제되면 예외 대신 문자열로 돌려줘, 모델이 다시 고르거나 답하게 한다.
+        if collection_name not in known_names:
+            logger.warning(
+                "검색 도구 컬렉션 선택 실패: collection_name=%s", collection_name
+            )
+            return _UNKNOWN_COLLECTION_MESSAGE.format(
+                name=collection_name, hint=unknown_hint
+            )
+        try:
+            async with session_factory() as db:
+                chunks = await retrieval_service.retrieve(db, collection_name, query)
+        except (CollectionMetaNotFoundError, CollectionNotFoundError):
+            logger.warning(
+                "검색 도구 컬렉션 삭제됨: collection_name=%s", collection_name
+            )
+            return _DELETED_COLLECTION_MESSAGE.format(name=collection_name)
         return _chunks_to_json(chunks, collection_name)
 
     return search_documents_routed

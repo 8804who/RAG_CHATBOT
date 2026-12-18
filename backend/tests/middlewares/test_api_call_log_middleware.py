@@ -11,206 +11,269 @@ from core.config import config
 from core.request_context import api_call_id_var
 from middlewares.api_call_log_middleware import ApiCallLogMiddleware, _resolve_user_id
 
-_LOGGER_NAME = "middlewares.api_call_log_middleware"
+_MODULE = "middlewares.api_call_log_middleware"
+_SESSION_COOKIE = f"{config.SESSION_COOKIE_NAME}=tok123"
 
 
 def _request(path: str = "/api/v1/models", cookie: str | None = None) -> Request:
-    headers = []
-    if cookie is not None:
-        headers.append((b"cookie", cookie.encode()))
-    scope = {
-        "type": "http",
-        "method": "GET",
-        "path": path,
-        "headers": headers,
-        "query_string": b"",
-    }
-    return Request(scope)
+    """GET 요청 생성(선택적으로 cookie 헤더 포함)."""
+    headers = [] if cookie is None else [(b"cookie", cookie.encode())]
+    return Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": path,
+            "headers": headers,
+            "query_string": b"",
+        }
+    )
 
 
-def _patch_session_local(monkeypatch, auth_repository: AsyncMock) -> None:
+@pytest.fixture
+def auth_repository(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    """
+    미들웨어의 DB 세션·인증 저장소를 대역으로 교체
+
+    Returns:
+        AsyncMock: 세션 조회에 쓰이는 인증 저장소 대역
+    """
+    repository = AsyncMock()
     session_cm = MagicMock()
     session_cm.__aenter__ = AsyncMock(return_value=AsyncMock())
     session_cm.__aexit__ = AsyncMock(return_value=False)
     monkeypatch.setattr(
-        "middlewares.api_call_log_middleware.AsyncSessionLocal",
-        MagicMock(return_value=session_cm),
+        f"{_MODULE}.AsyncSessionLocal", MagicMock(return_value=session_cm)
     )
-    monkeypatch.setattr(
-        "middlewares.api_call_log_middleware.get_auth_repository",
-        lambda: auth_repository,
-    )
+    monkeypatch.setattr(f"{_MODULE}.get_auth_repository", lambda: repository)
+    return repository
 
 
-def test_resolve_user_id_success_with_valid_session(monkeypatch):
-    # 유효한 세션 쿠키가 있으면 해당 user_id를 반환한다.
-    auth_repository = AsyncMock()
-    auth_repository.get_google_session.return_value = SimpleNamespace(user_id=7)
-    _patch_session_local(monkeypatch, auth_repository)
+@pytest.fixture
+def resolve_user_id(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    """
+    dispatch가 쓰는 user_id 조회를 대역으로 교체(기본: 비로그인 None)
 
-    result = asyncio.run(
-        _resolve_user_id(_request(cookie=f"{config.SESSION_COOKIE_NAME}=tok123"))
-    )
-
-    assert result == 7
-
-
-def test_resolve_user_id_failed_with_no_cookie(monkeypatch):
-    # 세션 쿠키가 없으면 DB 조회 없이 즉시 None을 반환한다.
-    auth_repository = AsyncMock()
-    _patch_session_local(monkeypatch, auth_repository)
-
-    result = asyncio.run(_resolve_user_id(_request()))
-
-    assert result is None
-    auth_repository.get_google_session.assert_not_awaited()
+    Returns:
+        AsyncMock: _resolve_user_id 대역
+    """
+    fake = AsyncMock(return_value=None)
+    monkeypatch.setattr(f"{_MODULE}._resolve_user_id", fake)
+    return fake
 
 
-def test_resolve_user_id_failed_with_expired_session(monkeypatch):
-    # 세션이 만료/무효해도 예외를 내지 않고 None을 반환한다(best-effort 조회).
-    auth_repository = AsyncMock()
-    auth_repository.get_google_session.return_value = None
-    _patch_session_local(monkeypatch, auth_repository)
-
-    result = asyncio.run(
-        _resolve_user_id(_request(cookie=f"{config.SESSION_COOKIE_NAME}=tok123"))
-    )
-
-    assert result is None
+@pytest.fixture
+def middleware() -> ApiCallLogMiddleware:
+    """API 호출 로그 미들웨어."""
+    return ApiCallLogMiddleware(app=AsyncMock())
 
 
-def test_dispatch_success_with_normal_call(monkeypatch, caplog):
-    # 2xx 응답은 INFO 레벨로 process_status=success와 함께 기록한다.
-    monkeypatch.setattr(
-        "middlewares.api_call_log_middleware._resolve_user_id",
-        AsyncMock(return_value=42),
-    )
-    middleware = ApiCallLogMiddleware(app=AsyncMock())
-    call_next = AsyncMock(return_value=Response(status_code=200))
-
-    with caplog.at_level(logging.INFO, logger=_LOGGER_NAME):
-        response = asyncio.run(middleware.dispatch(_request(), call_next))
-
-    assert response.status_code == 200
-    assert len(caplog.records) == 1
-    assert caplog.records[0].levelno == logging.INFO
-    assert "user_id=42" in caplog.text
-    assert "process_status=success" in caplog.text
-    assert "status_code=200" in caplog.text
+def _dispatch(
+    middleware: ApiCallLogMiddleware, call_next: AsyncMock, path: str = "/api/v1/models"
+) -> Response:
+    """미들웨어 dispatch 동기 실행."""
+    return asyncio.run(middleware.dispatch(_request(path=path), call_next))
 
 
-def test_dispatch_failed_with_4xx_status(monkeypatch, caplog):
-    # 4xx 응답은 WARNING 레벨로 process_status=failed와 함께 기록한다.
-    monkeypatch.setattr(
-        "middlewares.api_call_log_middleware._resolve_user_id",
-        AsyncMock(return_value=None),
-    )
-    middleware = ApiCallLogMiddleware(app=AsyncMock())
-    call_next = AsyncMock(return_value=Response(status_code=404))
+class TestResolveUserId:
+    def test_resolve_user_id_success_with_valid_session(self, auth_repository):
+        """
+        요청자 user_id 조회(성공) - 유효한 세션 쿠키
 
-    with caplog.at_level(logging.INFO, logger=_LOGGER_NAME):
-        response = asyncio.run(middleware.dispatch(_request(), call_next))
+        입력 데이터
+            - 세션 쿠키 tok123, 세션 user_id = 7
 
-    assert response.status_code == 404
-    assert caplog.records[0].levelno == logging.WARNING
-    assert "process_status=failed" in caplog.text
-    assert "user_id=None" in caplog.text
+        예상 출력 데이터
+            - 7
+        """
+        auth_repository.get_google_session.return_value = SimpleNamespace(user_id=7)
+
+        result = asyncio.run(_resolve_user_id(_request(cookie=_SESSION_COOKIE)))
+
+        assert result == 7
+
+    def test_resolve_user_id_failed_with_no_cookie(self, auth_repository):
+        """
+        요청자 user_id 조회(실패) - 세션 쿠키 없음
+
+        입력 데이터
+            - cookie 헤더 없음
+
+        예상 출력 데이터
+            - DB 조회 없이 None
+        """
+        result = asyncio.run(_resolve_user_id(_request()))
+
+        assert result is None
+        auth_repository.get_google_session.assert_not_awaited()
+
+    def test_resolve_user_id_failed_with_expired_session(self, auth_repository):
+        """
+        요청자 user_id 조회(실패) - 만료/무효 세션(best-effort 조회)
+
+        입력 데이터
+            - 세션 쿠키 tok123, 세션 조회 결과 None
+
+        예상 출력 데이터
+            - 예외 없이 None
+        """
+        auth_repository.get_google_session.return_value = None
+
+        result = asyncio.run(_resolve_user_id(_request(cookie=_SESSION_COOKIE)))
+
+        assert result is None
 
 
-def test_dispatch_failed_with_unhandled_exception(monkeypatch, caplog):
-    # call_next가 예외를 던지면 스택트레이스와 함께 남기고 그대로 재발생시킨다
-    # (등록된 예외 핸들러가 이미 처리하는 경우는 이 경로를 타지 않는다).
-    monkeypatch.setattr(
-        "middlewares.api_call_log_middleware._resolve_user_id",
-        AsyncMock(return_value=None),
-    )
-    middleware = ApiCallLogMiddleware(app=AsyncMock())
-    call_next = AsyncMock(side_effect=RuntimeError("boom"))
+class TestDispatch:
+    def test_dispatch_success_with_normal_call(
+        self, middleware, resolve_user_id, caplog
+    ):
+        """
+        API 호출 로그(성공) - 2xx 응답
 
-    with caplog.at_level(logging.INFO, logger=_LOGGER_NAME):
+        입력 데이터
+            - user_id = 42, call_next 응답 200
+
+        예상 출력 데이터
+            - 응답 200, INFO 로그 1건(user_id=42, process_status=success, status_code=200)
+        """
+        resolve_user_id.return_value = 42
+        call_next = AsyncMock(return_value=Response(status_code=200))
+
+        with caplog.at_level(logging.INFO, logger=_MODULE):
+            response = _dispatch(middleware, call_next)
+
+        assert response.status_code == 200
+        assert len(caplog.records) == 1
+        assert caplog.records[0].levelno == logging.INFO
+        assert "user_id=42" in caplog.text
+        assert "process_status=success" in caplog.text
+        assert "status_code=200" in caplog.text
+
+    def test_dispatch_failed_with_4xx_status(self, middleware, resolve_user_id, caplog):
+        """
+        API 호출 로그(실패) - 4xx 응답
+
+        입력 데이터
+            - 비로그인(user_id None), call_next 응답 404
+
+        예상 출력 데이터
+            - 응답 404, WARNING 로그(process_status=failed, user_id=None)
+        """
+        call_next = AsyncMock(return_value=Response(status_code=404))
+
+        with caplog.at_level(logging.INFO, logger=_MODULE):
+            response = _dispatch(middleware, call_next)
+
+        assert response.status_code == 404
+        assert caplog.records[0].levelno == logging.WARNING
+        assert "process_status=failed" in caplog.text
+        assert "user_id=None" in caplog.text
+
+    def test_dispatch_failed_with_unhandled_exception(
+        self, middleware, resolve_user_id, caplog
+    ):
+        """
+        API 호출 로그(실패) - call_next 미처리 예외
+
+        입력 데이터
+            - call_next가 RuntimeError("boom")(예외 핸들러가 처리하지 않은 경우)
+
+        예상 출력 데이터
+            - RuntimeError 재발생, 스택트레이스 포함 ERROR 로그(process_status=failed)
+        """
+        call_next = AsyncMock(side_effect=RuntimeError("boom"))
+
+        with caplog.at_level(logging.INFO, logger=_MODULE):
+            with pytest.raises(RuntimeError, match="boom"):
+                _dispatch(middleware, call_next)
+
+        assert caplog.records[0].levelno == logging.ERROR
+        assert caplog.records[0].exc_info is not None
+        assert "process_status=failed" in caplog.text
+
+    def test_dispatch_success_with_api_call_id_visible_during_call_next(
+        self, middleware, resolve_user_id
+    ):
+        """
+        API 호출 id 전파(성공) - call_next 실행 중 contextvar 설정
+
+        입력 데이터
+            - 정상 요청(call_next 안에서 api_call_id_var 조회)
+
+        예상 출력 데이터
+            - call_next 안에서는 api_call_id가 있어 하위 계층 로그에 붙음
+            - 응답 후 api_call_id_var는 None으로 리셋
+        """
+        seen_ids: list[str | None] = []
+
+        async def call_next(request: Request) -> Response:
+            seen_ids.append(api_call_id_var.get())
+            return Response(status_code=200)
+
+        assert api_call_id_var.get() is None
+        _dispatch(middleware, call_next)
+
+        assert seen_ids[0] is not None
+        assert api_call_id_var.get() is None
+
+    def test_dispatch_failed_with_api_call_id_reset_after_exception(
+        self, middleware, resolve_user_id
+    ):
+        """
+        API 호출 id 전파(실패) - call_next 예외 후에도 contextvar 리셋
+
+        입력 데이터
+            - call_next가 RuntimeError("boom")
+
+        예상 출력 데이터
+            - RuntimeError 재발생, api_call_id_var는 None(다음 요청으로 새지 않음)
+        """
+        call_next = AsyncMock(side_effect=RuntimeError("boom"))
+
         with pytest.raises(RuntimeError, match="boom"):
-            asyncio.run(middleware.dispatch(_request(), call_next))
+            _dispatch(middleware, call_next)
 
-    assert caplog.records[0].levelno == logging.ERROR
-    assert caplog.records[0].exc_info is not None
-    assert "process_status=failed" in caplog.text
+        assert api_call_id_var.get() is None
 
+    def test_dispatch_success_with_excluded_path_skipped(
+        self, middleware, resolve_user_id, caplog, monkeypatch
+    ):
+        """
+        API 호출 로그(성공) - 헬스체크 등 제외 경로는 기록 생략
 
-def test_dispatch_success_with_api_call_id_visible_during_call_next(monkeypatch):
-    # call_next 실행 중에는 contextvar가 설정돼 있어야, 그 안에서 실행되는
-    # service/repository 로그에도 core/logging_config.py 필터가 같은
-    # api_call_id를 자동으로 붙일 수 있다. 응답 후에는 반드시 리셋된다.
-    monkeypatch.setattr(
-        "middlewares.api_call_log_middleware._resolve_user_id",
-        AsyncMock(return_value=None),
-    )
-    middleware = ApiCallLogMiddleware(app=AsyncMock())
-    seen_ids: list[str | None] = []
+        입력 데이터
+            - LOG_INFRA_ENDPOINTS = False, GET /health(제외 경로)
 
-    async def call_next(request):
-        seen_ids.append(api_call_id_var.get())
-        return Response(status_code=200)
+        예상 출력 데이터
+            - 응답 200, user_id 조회 없음, 로그 없음
+        """
+        monkeypatch.setattr(config, "LOG_INFRA_ENDPOINTS", False)
+        call_next = AsyncMock(return_value=Response(status_code=200))
 
-    assert api_call_id_var.get() is None
-    asyncio.run(middleware.dispatch(_request(), call_next))
+        with caplog.at_level(logging.INFO, logger=_MODULE):
+            response = _dispatch(middleware, call_next, path="/health")
 
-    assert seen_ids[0] is not None
-    assert api_call_id_var.get() is None
+        assert response.status_code == 200
+        resolve_user_id.assert_not_called()
+        assert caplog.records == []
 
+    def test_dispatch_success_with_excluded_path_logging_enabled(
+        self, middleware, resolve_user_id, caplog, monkeypatch
+    ):
+        """
+        API 호출 로그(성공) - 인프라 경로 로그 노출 설정
 
-def test_dispatch_failed_with_api_call_id_reset_after_exception(monkeypatch):
-    # call_next가 예외를 던져도 contextvar는 반드시 리셋되어 다음 요청으로
-    # 새어 들어가지 않는다.
-    monkeypatch.setattr(
-        "middlewares.api_call_log_middleware._resolve_user_id",
-        AsyncMock(return_value=None),
-    )
-    middleware = ApiCallLogMiddleware(app=AsyncMock())
-    call_next = AsyncMock(side_effect=RuntimeError("boom"))
+        입력 데이터
+            - LOG_INFRA_ENDPOINTS = True, GET /metrics
 
-    with pytest.raises(RuntimeError, match="boom"):
-        asyncio.run(middleware.dispatch(_request(), call_next))
+        예상 출력 데이터
+            - 제외 경로여도 API 호출 완료 로그 1건 기록
+        """
+        monkeypatch.setattr(config, "LOG_INFRA_ENDPOINTS", True)
+        call_next = AsyncMock(return_value=Response(status_code=200))
 
-    assert api_call_id_var.get() is None
+        with caplog.at_level(logging.INFO, logger=_MODULE):
+            _dispatch(middleware, call_next, path="/metrics")
 
-
-def test_dispatch_skip_with_excluded_path(monkeypatch, caplog):
-    # 헬스체크 등 제외 경로는 user_id 조회도, 로그도 남기지 않는다.
-    resolve_mock = AsyncMock(return_value=1)
-    monkeypatch.setattr(
-        "middlewares.api_call_log_middleware._resolve_user_id", resolve_mock
-    )
-    middleware = ApiCallLogMiddleware(app=AsyncMock())
-    call_next = AsyncMock(return_value=Response(status_code=200))
-
-    with caplog.at_level(logging.INFO, logger=_LOGGER_NAME):
-        response = asyncio.run(middleware.dispatch(_request(path="/health"), call_next))
-
-    assert response.status_code == 200
-    resolve_mock.assert_not_called()
-    assert caplog.records == []
-
-
-def test_dispatch_success_with_excluded_path_logging_enabled(monkeypatch, caplog):
-    """
-    인프라 경로 로그 노출(성공)
-
-    입력 데이터
-        - LOG_INFRA_ENDPOINTS = True, GET /metrics
-
-    예상 출력 데이터
-        - 제외 경로여도 API 호출 완료 로그 1건 기록
-    """
-    monkeypatch.setattr(config, "LOG_INFRA_ENDPOINTS", True)
-    monkeypatch.setattr(
-        "middlewares.api_call_log_middleware._resolve_user_id",
-        AsyncMock(return_value=None),
-    )
-    middleware = ApiCallLogMiddleware(app=AsyncMock())
-    call_next = AsyncMock(return_value=Response(status_code=200))
-
-    with caplog.at_level(logging.INFO, logger=_LOGGER_NAME):
-        asyncio.run(middleware.dispatch(_request(path="/metrics"), call_next))
-
-    assert len(caplog.records) == 1
-    assert "GET /metrics" in caplog.records[0].getMessage()
+        assert len(caplog.records) == 1
+        assert "GET /metrics" in caplog.records[0].getMessage()

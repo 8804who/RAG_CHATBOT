@@ -78,3 +78,12 @@
 
 - Cleanup: removed 2 users, 2 sessions, 2 chats and their messages, usage/tool logs and checkpoints (before-counts printed in the run; after = 0 rows); API and vite stopped; no Redis/Qdrant changes.
 - Not re-verified: KI-059 empty-chat row after a failed first turn and orphan `document_progress_status` rows on collection delete.
+
+### QA-004 · 2026-12-18 · T-061 UI E2E suite in `e2e/` (written, live run VERIFY_BLOCKED)
+- Environment: Docker daemon DOWN, so no Postgres/Redis/Qdrant/Kafka, no API, no worker, no mock LLM, no vite. Nothing was executed against a live stack.
+- Delivered: `e2e/` (package.json, tsconfig, playwright.config.ts with one `chromium` project and no `webServer`, `.env.example`, README with start order and commands, `src/` db seeding + fixtures + global setup/teardown, 5 specs).
+- Listed vs run: **79 listed** (`npx playwright test --list`: auth 12, collections 18, documents 17, chat 22, my-page + responsive 10), **0 run, 0 passed, 0 failed**. `npx tsc --noEmit` passes; no `any`; `export default` only where Playwright requires it (config, global setup/teardown).
+- Live run: VERIFY_BLOCKED. Selectors and expected strings come from reading `frontend/src`, backend routes and `e2e/mock/mock_llm.py`; none have been confirmed in a browser.
+- Assumptions to confirm on the first live run: (1) mock `search_documents` call returns citations for a pinned collection with an indexed doc; (2) a stream cut or LLM 500 stores 0 `chat_messages` (D-016); (3) `DELETE /chats/{id}` returns 409 during a running turn; (4) the document list shows the chunk count after INDEXED without a reload; (5) a mid-session 401 on a data GET shows "Could not load collections." (the SPA has no global 401 redirect; recorded as behaviour, not asserted as a bug).
+- Not covered: real Google OAuth redirect, axe/keyboard-only pass, multi-tab refresh (KI-053), Redis lock expiry with a crashed worker, mobile for documents/collections beyond the no-horizontal-scroll check.
+- Failures / KI: none recorded (nothing ran).

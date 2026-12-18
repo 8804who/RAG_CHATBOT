@@ -44,9 +44,6 @@ qdrant_data/
 # Private job-search notes
 docs/career/
 
-# Alembic
-backend/app/migrations/versions/
-
 # cache
 .cache/
 # Added by code-review-graph

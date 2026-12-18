@@ -237,3 +237,101 @@ Notes (non-blocking):
 - N3, the F3 note stands. A disconnect while the generator is suspended at a `yield` relies on the asyncgen finalizer. This is accepted.
 
 Not reviewed: live Redis/Postgres/OpenAI streaming and nginx pass-through.
+
+## CR-021 · 2026-12-18 · backend-code-reviewer · T-060 (reviews T-059 e2e OpenAI mock + container setup, uncommitted, main)
+
+Verdict: PASS_WITH_NOTES. No blocking findings.
+
+Reviewed: `e2e/mock/mock_llm.py`, `test_mock_llm.py`, `Dockerfile`, `docker-compose.e2e.yaml`, `git diff service-docker-compose.yaml`; refs `core/model_config/chat_model_config.py`, `clients/embedding/openai_embedding_client.py`, `services/agent/agent_orchestrator.py`, `uv.lock`.
+
+Checks run (from `backend/app`):
+- `PYTHONPATH=. uv run pytest ../../e2e/mock -q` -> 12 passed.
+- Real-network repro (scratch, `python -I`): mock under real `uvicorn` on :9199 with `OPENAI_BASE_URL` env and the backend's `ChatOpenAI(stream_usage=True, max_retries=2)` settings.
+  - Plain `astream`: parsed 4 content deltas plus empty usage/finish chunks, 0.02s. So the SSE chunk format, role-first delta, `choices: []` usage chunk and `[DONE]` all parse in langchain.
+  - `[e2e:stream-cut]`: after 2 deltas the client got `OpenAIConnectionError` (subclass of `openai.APIConnectionError`) in 0.01s. No hang, no SDK retry (mid-stream). uvicorn logs one ERROR traceback server-side (harmless).
+  - `[e2e:llm-500]` via `ainvoke`: `InternalServerError` after 1.2s (SDK retries 2x, all 500). Fine.
+  - `OPENAI_BASE_URL` is honoured by both `ChatOpenAI` (no `base_url` arg) and the embedding client's `AsyncOpenAI(api_key=...)`, so the override needs no backend code change.
+- `docker compose config`, image build and run: not run by me (Docker daemon down); PM's `config -q` exit 0 is taken as reported. Base tag `python:3.13.18-slim-bookworm` exists (Docker Hub API returned 200).
+
+Focus answers:
+1. SSE format: OK (above). Tool-call turn uses name chunk then arguments chunk with `finish_reason: tool_calls`, which langchain assembles; verified by the 3 stream tests with `ChatOpenAI`.
+2. Marker scope: OK. `user_text` is the last `role == "user"` message (`mock_llm.py:216`); `tool` messages are ignored; the orchestrator only appends one `HumanMessage(query)` per turn (`agent_orchestrator.py:98`) and history lives in the checkpointer, so a marker in an earlier turn does not re-trigger. Gap: no test asserts this (see F2).
+3. Stream-cut hang: no. Shown above with real uvicorn; the ASGI exception makes uvicorn close the transport without the terminating chunk, and the client fails at once. The in-process test (`raise_app_exceptions`) alone would not prove this; my run does.
+4. Dockerfile: non-root (`USER 10001`, numeric), tag pinned to a patch version, fastapi/uvicorn pinned and equal to `uv.lock` (0.136.3 / 0.49.0), app file root-owned read-only, no `EXPOSE`-only host publish (no `ports:` in override, so :9100 is reachable only on the compose network).
+5. Local setup unchanged: yes when `backend/app/.env` exists (same file loaded, same order). Compose merges `env_file` lists by appending, and `environment` wins over `env_file`, so a local real `.env` cannot leak a real `OPENAI_API_KEY` into an e2e run (`sk-mock` overrides; Langfuse/Tavily blanked). One behavior change, F3.
+6. Secrets: none committed or required. Only dummies (`sk-mock`, `dummy`, `dummy-e2e`). `docker.env` is gitignored and `required: false` in the override.
+7. test_code.md / Korean: docstrings and comments are Korean and in the project's format; test names follow `test_*_success/failed_with_*`. Not verified line by line against every rule in `test_code.md`.
+
+| # | Severity | Location | Problem | Fix | Conf. |
+|---|---|---|---|---|---|
+| F1 | Minor | `service-docker-compose.yaml:9-11` | `required: false` makes a missing `backend/app/.env` silent for every user, not only CI. A fresh local clone now starts api/ingest-worker without secrets and fails later at config validation (or runs with defaults) instead of a clear compose error. Also needs Compose >= 2.24. | Keep the base file strict and put `required: false` only in `e2e/mock/docker-compose.e2e.yaml`. Merge appends env_file lists, so instead override with `env_file: !override [ {path: docker.env, required: false} ]` (Compose >= 2.24) so the base `.env` entry is dropped in e2e. | confirmed (by reading; not run, `docker compose` merge semantics from docs/PM `config -q`) |
+| F2 | Minor (test gap) | `e2e/mock/test_mock_llm.py` | No test that a marker in an earlier user message does not re-trigger (the property qa's multi-turn UI tests depend on), and the stream-cut test uses an in-process ASGI transport only. | Add one test with messages `[user "[e2e:llm-500]", assistant, user "정상"]` expecting 200, and one stream-cut case through real uvicorn (subprocess) like my scratch repro. | confirmed |
+| F3 | Minor | `e2e/mock/Dockerfile:2` | Tag is pinned but not by digest, and starlette/h11/pydantic come in transitively unpinned, so a rebuild can drift from the `uv.lock` set the tests ran against. | Optional: pin `starlette` too, or add the digest in CI. | plausible |
+| F4 | Minor | `e2e/mock/docker-compose.e2e.yaml:15-17` | The override relies on `docker.env` for Postgres/Redis credentials but marks it `required: false`; if CI forgets to create it, api starts with a missing DB password and fails late. | Mention in T-062 that CI must create `docker.env` (the docstring does), or add a `docker compose config` step that asserts it. | plausible |
+| F5 | Nit | `mock_llm.py:230-231` | `[e2e:slow]` sleeps before response headers, not between deltas, so it simulates a slow first byte (still below `CHAT_MODEL_TIMEOUT_SECONDS=60`, no retry). Matches the stated contract ("delays the answer"); only note it in case a UI test expects partial text first. | None. | confirmed |
+
+Not reviewed: image build and container run (daemon down), healthcheck behavior in compose, the Playwright suite, whether `docker.env` dummy generation in CI exists (T-062).
+Test coverage gaps: F2; no test for `routed` collection selection beyond what the tool test covers; embeddings marker only tested with the SDK passing strings (the backend client does the same, so OK).
+
+## CR-022 · 2026-12-18 · backend-code-reviewer · T-060 re-review (T-059 revision 2, against CR-021)
+
+Verdict: PASS_WITH_NOTES. No blocking findings. CR-021 F1 and F2 are closed. F3 and F4 stay open by decision (F4 tracked on T-062).
+
+Checks run:
+- `git diff HEAD -- service-docker-compose.yaml`: empty (base file reverted, `.env` stays required there).
+- `docker compose -f service-docker-compose.yaml -f e2e/mock/docker-compose.e2e.yaml config` (Compose v5.8.1, offline, `docker.env` and `backend/app/.env` both present locally):
+  - `!override` replaces only the `env_file` list. The base `environment` block still merges: api and ingest-worker keep `KAFKA_BOOTSTRAP_SERVERS`, `QDRANT_URL`, `REDIS_HOST`, `POSTGRES_HOST`, `FASTEMBED_CACHE_PATH`, `HF_HUB_*`, and the e2e keys (`OPENAI_BASE_URL=http://mock-llm:9100/v1`, `OPENAI_API_KEY=sk-mock`, blank Langfuse/Tavily) win.
+  - `docker.env` is loaded (`POSTGRES_USER`, Qdrant key present). Keys that exist only in `backend/app/.env` (`GOOGLE_REDIRECT_URI`, `REDIS_PORT`, `SESSION_*`, `QDRANT_API_KEY`, ...) are absent from the merged output, so the base `.env` entry is dropped as intended.
+- `uv run pytest ../../e2e/mock -q` (from `backend/app`): 13 passed.
+- F2 test (`test_mock_llm.py:291`): sends user (marker) -> assistant -> user (clean) with tools, and asserts a normal tool call with `query == "정상 질문"`. It fails if the marker were scanned across history, so it covers the CR-021 gap.
+
+Findings:
+| # | Severity | Location | Problem | Fix | Conf. |
+|---|---|---|---|---|---|
+| N1 | Minor | `e2e/mock/docker-compose.e2e.yaml:37-38` | `"9100:9100"` binds all host interfaces, and the mock has no auth. Nothing in this repo clashes: the monitoring compose publishes only :9090 and :3000, and `node-exporter` has no host port (its :9100 is compose-network only). A real host `node_exporter` on Linux dev boxes defaults to :9100 and would fail the bind (`port is already allocated`). Containers reach the mock by service name, so the publish is only for the host preflight. | Use `"127.0.0.1:9100:9100"`. If port clashes matter, make it `"${E2E_MOCK_PORT:-9100}:9100"` and set `E2E_MOCK_URL` to match. | confirmed (config + grep); clash is environment-dependent |
+| N2 | Nit | `e2e/mock/docker-compose.e2e.yaml:6`, `mock_llm.py:31-33` | `!override` needs Compose >= 2.24, which is documented. An older Compose appends instead (or errors), so the CI image must meet it. | State the minimum in T-062's CI setup. | plausible |
+
+Safe to publish? Yes for local and CI use; N1 is a hardening note, not a blocker.
+
+Not reviewed: image build and container start (daemon down, per PM), healthcheck in a live run, the Playwright suite. Open from CR-021: F3 (no digest pin, transitive starlette/h11/pydantic unpinned), F4 (CI must create `docker.env`, T-062).
+
+## CR-023 · 2026-12-18 · backend-code-reviewer · T-063 tests refactor, T-062 CI workflow, T-065 upload 404 (uncommitted, main)
+
+Verdicts: T-063 PASS_WITH_NOTES. T-062 CHANGES_REQUIRED. T-065 PASS.
+
+Checks run (backend/app): `uv run pytest -q` -> `245 passed, 1 warning in 19.20s`. `uv run ruff check . ../tests` -> `All checks passed!`. `uv run ruff format --check . ../tests` -> `132 files already formatted`. `cd e2e/mock && uv run --project ../../backend/app pytest -q test_mock_llm.py` -> `14 passed in 2.91s`. `gh api` tag lookups for every action in ci.yml. Docker not touched.
+
+Findings
+- F1 (Major, confirmed) `.github/workflows/ci.yml:20,44,112` (lint, pytest): `astral-sh/setup-uv@v10` does not resolve. setup-uv publishes only full tags (`v10.0.0` ... `v10.4.2`); `gh api repos/astral-sh/setup-uv/git/ref/tags/v10` -> 404 (also v9 and v8). Both the `lint` and `pytest` jobs fail at "Set up job", and `e2e` never runs. actionlint does not check that a ref exists. Fix: pin `astral-sh/setup-uv@v10.4.2` (or a commit SHA). checkout@v7, setup-node@v7, cache@v6, cache/restore@v6 and upload-artifact@v7 resolve.
+- F2 (Major, confirmed) untracked files CI needs: `git status` shows `?? e2e/`, `?? .github/`, `?? backend/app/migrations/versions/`. The pytest job runs `e2e/mock/test_mock_llm.py`, and the e2e job builds from `e2e/mock` and runs Playwright. The e2e override and the alembic run need those files in the commit, or CI is red on the first push. Add all three in the same commit.
+- F3 (Minor) `ci.yml` `concurrency: ci-${{ github.ref }}` with cancel-in-progress also cancels the previous run on `push` to main, so a quick follow-up push loses the earlier run's result and its fastembed cache save. Fix: `cancel-in-progress: ${{ github.event_name == 'pull_request' }}`.
+- F4 (Minor) `e2e/README.md:15` says Node 22+, CI uses Node 24. Actions are tag-pinned, not SHA-pinned (`permissions: contents: read` limits the blast radius). `postgres:latest` etc. in the system compose are unpinned (pre-existing).
+- F5 (Minor, T-063) `tests/api/v1/endpoints/test_chats.py:155-173`: the three send-message error cases merged into one parametrized test (404/403/409). Coverage is kept, and it now also checks `detail` for each. No loss.
+- F6 (Note, T-065) `document_service.py` `accept_upload`: the existence check and the Kafka publish are not atomic. A collection deleted in between still gets a status row plus a message. The worker already handles a missing collection, and the window is small. Not blocking.
+
+T-063 detail: test count 176 -> 245 (HEAD has 176 test functions across backend/tests; none deleted without equivalent). Merges into parametrize keep every case: `test_clients` 2 -> 1 (3 params), `test_responses` 9 -> 4 (all cases kept as params). A normalized assert-line diff against HEAD showed 111 lines no longer verbatim. I checked about 25 of the key ones: they are present under renamed fixtures (`deps[...]` -> fixtures, `status_repo` -> `status_repository`) or inside parametrize (409 turn-in-progress, lock key/TTL, aprune, durability, RemoveMessage restore, VectorParamsDiff, owner_id, len(chat.id)==32, lifespan close x4, total_cost). conftests: all function-scoped, no module state. `FakeSessionFactory` is created per test. `test_documents.py` clears `dependency_overrides` on teardown. `autouse` is only in test_agent_orchestrator.py:333. test_code.md: Korean docstrings, success/failed names and 3+ cases hold in the files I read. Not fully diffed line by line: test_agent_orchestrator.py (2813-line diff), test_middleware, test_qdrant_repository.
+
+T-062 detail (all OK except F1/F2): triggers PR->main and push main; `e2e` needs [lint, pytest]. The 12 required vars (POSTGRES x5, REDIS_HOST, REDIS_PASSWORD, QDRANT_URL, GOOGLE x2, SESSION_SECRET) match core/config.py, plus OPENAI_API_KEY. docker.env is written before any compose call, and it is gitignored. `--env-file docker.env` is on the service up and logs commands (needed for QDRANT_API_KEY). Health waits: api 600s, frontend 60s (the api container restarts until postgres/kafka are up; `restart: unless-stopped`). The fastembed cache saves in pytest on success, e2e restores and seeds the volume at /cache/fastembed with uid 10001 (matches the Dockerfile USER). Artifact and logs run on `failure()`. Only dummy secrets, none echoed. `e2e` needs `docker.env` to exist for the infra compose `env_file`: it does.
+
+T-065 detail: check precedes the status row and the publish; the 404 maps through `CollectionNotFoundError.response_message` (no internals); `get_document_service` passes the new repo; the `DocumentService(` constructor is called only in dependencies/services.py (tests updated). Tests: ok/404/422 plus service-level no-record/no-publish. API_CONTRACTS.md:28 matches the code.
+
+Migrations: 5 files, not 6 (user said 6; recheck whether one is missing or only the count was off). Chain is linear: b278b6c85c11 (root, down=None) -> 809bddacc21d -> 4fc734fe82b9 -> a1673337c0a5 -> dca49e886c7d. One head, no branches. grep for password/secret/token/url finds only column names and constraints, no secrets. `__pycache__` stays ignored.
+
+Test gaps: no test that the e2e/CI wiring works end to end (cannot run here); the workflow itself is untested until pushed.
+
+## CR-024 · 2026-12-18 · backend-code-reviewer · T-066 lazy fastembed load, routed-search unknown collection, CI image cache (commit 3771e9f)
+
+Verdict: PASS_WITH_NOTES. No blocking findings.
+
+Checks run (backend/app): `uv run pytest -q` -> `259 passed in 7.95s`. `uv run ruff check . ../tests` -> `All checks passed!`. `gh api repos/<o>/git/matching-refs/tags/v` for buildx, bake, cache, checkout, setup-node: v4, v7, v6, v7, v7 exist. `astral-sh/setup-uv@v10.4.2` is a full tag (CR-023 F1 fixed). Docker, GitHub and the postgres MCP (connection closed) not used.
+
+Findings
+- F1 (Major for prod, not blocking merge, confirmed by reading) `fastembed_embedding_client.py:_get_model`, `retrieval_service.retrieve`: the first query on an e5 collection after each restart loads the model (~66 s) inside the turn. The per-chat Redis turn lock is held (lock TTL 300 s, turn timeout 240 s, nginx `proxy_read_timeout` 300 s), so a 66 s load fits and does not trip a timeout. An empty fastembed volume (fresh deploy) adds the 2.1 GB download, which can pass 240 s. The caller sees no SSE token for ~66 s and other sends on that chat get 409. Every concurrent first query on that model parks one worker thread on the lock (anyio default limit 40, shared). Fix: startup background preload (see below), before real traffic.
+- F2 (Minor, plausible) `services/agent/tools.py:118-120`: `async with session_factory()` wraps the whole `retrieve`, so a pooled DB connection is held through the model load. Concurrent first queries each hold one for up to ~66 s. Pre-existing shape, amplified by lazy load. The preload removes the practical impact.
+- F3 (Minor) Loop-safety is correct: the build runs inside `_run`, which runs in `anyio.to_thread`. The loop is never blocked. A failed build raises while the lock is held, then releases it and leaves `_model=None`, so the next call retries (tested). The scheme is a plain lock, not double-checked locking. It is correct, and the uncontended hot-path cost is negligible. The comment calls it thread-safe, which is accurate. `to_thread.run_sync` is non-abandonable, so a turn timeout is delivered only after the load thread finishes.
+- F4 (Minor) `tools.py` unknown-name path: the exception tuple is exactly `CollectionMetaNotFoundError, CollectionNotFoundError`. `DenseVectorNotConfiguredError` and everything else still propagate. The returned string only contains the model-supplied name and catalog names that are already in the tool description, with no internals. The catalog is built per turn (`agent_orchestrator.py:639`), so staleness is bounded to one turn: a collection created mid-turn is rejected as unknown (safe, retry next turn). The log line interpolates the LLM-chosen name via `%s` args (rule-compliant, so no injection).
+- F5 (Note) CI: the bake targets are `api,frontend,mock-llm`. api and ingest-worker share `image: rag_chatbot_backend`, so `up -d` without `--build` finds the loaded images and does not rebuild. Scopes are distinct (backend, frontend, mock-llm). The Playwright key hashes the lockfile (browser version follows it), and cache-hit runs still `install-deps`. `image: rag_chatbot_frontend` only renames the built image for plain `up --build` (it rebuilds and retags, and the old `rag_chatbot_service-frontend` image is orphaned). mode=max for 3 scopes plus uv and npm caches counts against the 10 GB repo cache quota: watch for eviction. The 180 s health wait depends on a cold alembic + Kafka connect, unverified on GitHub (the run is in progress).
+
+Tests: the concurrency test (8 `asyncio.gather` calls, 50 ms slow load, `call_count == 1`) really goes through threads. The retry test and the not-loaded-at-init test are good. The orchestrator test uses the real graph and ToolNode, and asserts `retrieve` not awaited and the ToolMessage text, so it is meaningful. Gaps: the deleted-mid-chat path is tested only at tool level, with no ToolNode. I did not open the bm25 tests. No test of the lazy-load wait through `retrieve`.
+
+Recommendation on #4 (preload): do it as a follow-up before production traffic. It is not required to merge. Sketch: `EmbeddingClient.warmup()` (client: `await anyio.to_thread.run_sync(self._get_model)`), `EmbeddingService.warmup(model_names)` (service: resolve through the registry, log with a Korean message, swallow and log failures so a bad download never breaks startup), `CollectionMetadataRepository.list_embedding_models(db)` (distinct `embedding_model`), and in `main.py` lifespan `asyncio.create_task` of a small service function, kept in the `AsyncExitStack` and cancelled on close. It must not block `/health`.
