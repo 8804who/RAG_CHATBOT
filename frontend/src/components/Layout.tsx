@@ -78,7 +78,7 @@ export function Layout(): React.JSX.Element {
           </button>
         </div>
 
-        <nav className="flex-1 space-y-1 px-3">
+        <nav aria-label="Main" className="flex-1 space-y-1 px-3">
           {navItems.map((item) => (
             <NavLink
               key={item.to}
