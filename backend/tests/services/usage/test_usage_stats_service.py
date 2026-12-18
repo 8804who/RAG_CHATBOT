@@ -1,22 +1,41 @@
 import asyncio
 from unittest.mock import AsyncMock
 
+import pytest
+
 from schemes.dto.usage import ChatUsageRow, EmbeddingUsageRow, ModelPrice
 from services.usage.usage_stats_service import UsageStatsService
 
 
-def _make_service() -> tuple[UsageStatsService, AsyncMock, AsyncMock]:
-    log_repo = AsyncMock()
-    pricing_repo = AsyncMock()
-    service = UsageStatsService(
-        log_repository=log_repo, pricing_repository=pricing_repo
-    )
-    return service, log_repo, pricing_repo
+@pytest.fixture
+def log_repo() -> AsyncMock:
+    """사용량 집계 로그 저장소 대역."""
+    return AsyncMock()
 
 
-def test_get_user_stats_success_with_pricing():
-    # 임베딩/채팅 토큰을 모델별 단가와 곱해 비용을 계산하고 합산한다.
-    service, log_repo, pricing_repo = _make_service()
+@pytest.fixture
+def pricing_repo() -> AsyncMock:
+    """모델 단가 저장소 대역."""
+    return AsyncMock()
+
+
+@pytest.fixture
+def service(log_repo: AsyncMock, pricing_repo: AsyncMock) -> UsageStatsService:
+    """대역 의존성으로 만든 사용량 통계 서비스."""
+    return UsageStatsService(log_repository=log_repo, pricing_repository=pricing_repo)
+
+
+def test_get_user_stats_success_with_pricing(service, log_repo, pricing_repo):
+    """
+    사용자 사용량 통계(성공) - 모델별 단가로 비용 계산 후 합산
+
+    입력 데이터
+        - 임베딩 text-embedding-3-small 1M 토큰(단가 0.02/1M)
+        - 채팅 claude 입력 1M, 출력 0.5M, 추론 0.5M(단가 입력 3.0/1M, 출력 15.0/1M)
+
+    예상 출력 데이터
+        - 임베딩 비용 0.02, 채팅 total_tokens 2M·비용 18.0, total_cost 18.02
+    """
     log_repo.aggregate_embedding_usage.return_value = [
         EmbeddingUsageRow(
             model="text-embedding-3-small", total_tokens=1_000_000, document_count=2
@@ -52,9 +71,16 @@ def test_get_user_stats_success_with_pricing():
     assert result.total_cost == 18.02
 
 
-def test_get_user_stats_success_without_pricing_marks_cost_none():
-    # 단가가 없는 모델은 cost=None이고 total_cost 합산에서 제외된다.
-    service, log_repo, pricing_repo = _make_service()
+def test_get_user_stats_success_with_unpriced_model(service, log_repo, pricing_repo):
+    """
+    사용자 사용량 통계(성공) - 단가가 없는 모델
+
+    입력 데이터
+        - 임베딩 unpriced 1M 토큰, 단가표 비어 있음
+
+    예상 출력 데이터
+        - cost None, currency None, total_cost 0.0(합산 제외)
+    """
     log_repo.aggregate_embedding_usage.return_value = [
         EmbeddingUsageRow(model="unpriced", total_tokens=1_000_000, document_count=1),
     ]
@@ -68,9 +94,16 @@ def test_get_user_stats_success_without_pricing_marks_cost_none():
     assert result.total_cost == 0.0
 
 
-def test_get_user_stats_success_with_empty_usage():
-    # 사용 이력이 없으면 빈 목록과 0 비용을 반환한다.
-    service, log_repo, pricing_repo = _make_service()
+def test_get_user_stats_success_with_empty_usage(service, log_repo, pricing_repo):
+    """
+    사용자 사용량 통계(성공) - 사용 이력 없음
+
+    입력 데이터
+        - 임베딩·채팅 집계 행 없음
+
+    예상 출력 데이터
+        - 빈 목록, total_cost 0.0
+    """
     log_repo.aggregate_embedding_usage.return_value = []
     log_repo.aggregate_chat_usage.return_value = []
     pricing_repo.get_price_map.return_value = {}

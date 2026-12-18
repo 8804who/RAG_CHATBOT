@@ -91,15 +91,6 @@
 - Verification: code read only; relied on the PM pytest/ruff run.
 - Cost: 37918 tokens, 4 tool uses, 16 s
 
-### 2026-11-28 · system-architect · T-045
-- Work: approved PM's SSE streaming contract with amendments (lock owned/released by the stream generator, TTL ceiling if client drops before first chunk; explicit `stream_usage=True` on ChatOpenAI); recorded D-018
-- Files: `docs/harness/DECISION_LOG.md` (D-018), `docs/harness/API_CONTRACTS.md` (endpoint row, SSE note, change history)
-- Deliverables: D-018 (PM accepted 2026-11-28)
-- Verification: docs only; checked installed FastAPI 0.136.3 / Starlette 1.3.0 / uvicorn source for session lifetime and disconnect handling (as reported). No tests run
-- Issues found: streamed calls log status 200 and header-time duration in ApiCallLogMiddleware (known limit in D-018)
-- Follow-up: T-046 must test disconnect → rollback through the real middleware stack
-- Cost: 55606 tokens / 13 tool uses / 145s
-
 ### 2026-11-28 · frontend-developer · T-048
 - Work: token-by-token chat answers via fetch+ReadableStream SSE parser; `streamMessage` replaces unused `sendMessage`; streaming bubble reuses MessageBubble, ThinkingIndicator until first token; `aria-busy` while streaming; nginx `proxy_buffering off`
 - Files: `frontend/src/lib/api/{client.ts,sse.ts(new),chat.ts}`, `frontend/src/lib/types.ts`, `frontend/src/hooks/useChat.ts`, `frontend/src/pages/ChatPage.tsx`, `frontend/nginx.conf`, `docs/ARCHITECTURE.md:56`
@@ -145,20 +136,57 @@
 - Follow-up: user runs the live smoke steps
 - Cost: n/a
 
-### 2026-12-18 · backend-code-reviewer · T-051
-- Work: whole-repo design-quality review of `backend/app` (readability, reusability, architecture, OOP)
-- Files: none edited (read-only)
-- Deliverables: 25 ranked findings in the session report → board tasks T-052..T-055
-- Verification: static read only; ruff/pytest not run; graph index stale, findings checked against source. Main session re-checked 4 hard violations via grep/sed
-- Issues found: none filed as KI (design debt tracked as T-052..T-055)
-- Follow-up: backend-developer T-052 first
-- Cost: 123357 tokens / 17 tool uses / 57s
+### 2026-12-18 · backend-developer · T-059
+- Work: e2e-owned OpenAI mock (chat stream + non-stream, tool_call→answer, embeddings, markers llm-500 / stream-cut / slow / embed-fail)
+- Files: e2e/mock/mock_llm.py, e2e/mock/test_mock_llm.py
+- Deliverables: code + tests
+- Verification: `cd backend/app && uv run pytest ../../e2e/mock -q` → 12 passed (PM re-ran: 12 passed); ruff clean; live smoke on :9100 (stream-cut → RemoteProtocolError, default ends with [DONE]) as reported
+- Issues found: none (note: llm-500 makes the backend call the mock 3x due to max_retries=2)
+- Follow-up: backend-developer revision for container/CI prep, then backend-code-reviewer (T-060)
+- Cost: 94202 tokens / 11 tool uses / 171909 ms
 
-### 2026-12-18 · frontend-code-reviewer · T-051
-- Work: whole-repo design-quality review of `frontend/src`
-- Files: none edited (read-only)
-- Deliverables: 20 ranked findings in the session report → board tasks T-056..T-058
-- Verification: static read only; build/lint not run
-- Issues found: none filed as KI. Finding #18 (Korean comment in `EditCollectionForm.tsx:51` "breaks English-only convention") not adopted: CLAUDE.md says comments are Korean
-- Follow-up: frontend-developer T-056 first
-- Cost: 80639 tokens / 6 tool uses / 33s
+### 2026-12-18 · backend-developer · T-059 (revision: container)
+- Work: containerized the e2e mock; e2e override compose with dummy secrets; backend env_file made optional
+- Files: e2e/mock/Dockerfile, e2e/mock/docker-compose.e2e.yaml, e2e/mock/mock_llm.py:20-31, service-docker-compose.yaml:9-11
+- Deliverables: compose override + Dockerfile
+- Verification: compose config (base and with override) exit 0 with and without .env/docker.env (reported); PM re-ran merged `config -q` → exit 0; pytest e2e/mock 12 passed. Image build/run NOT run (docker daemon down)
+- Issues found: CI blockers recorded on the T-062 row (docker.env, readiness, fastembed download, ports)
+- Follow-up: backend-code-reviewer T-060
+- Cost: 89209 tokens / 13 tool uses / 108206 ms
+
+### 2026-12-18 · qa-engineer · T-061
+- Work: Playwright UI E2E suite in e2e/ (auth 12, collections 18, documents 17, chat 22, my-page+responsive 10)
+- Files: e2e/package.json, tsconfig.json, .env.example, .gitignore, playwright.config.ts, src/{db,global-setup,global-teardown,fixtures,session-file}.ts, tests/*.spec.ts, README.md; docs/harness/QA_REPORT.md (QA-004)
+- Deliverables: suite + README
+- Verification: `npx tsc --noEmit` exit 0; `npx playwright test --list` → 79 tests (PM re-ran both: same). Live run: 0 of 79 run (VERIFY_BLOCKED: docker daemon down)
+- Issues found: none recorded (nothing ran); 5 behaviours to confirm on first live run (QA-004)
+- Follow-up: qa-engineer revision for env-configurable targets + CI mode
+- Cost: 172494 tokens / 30 tool uses / 326907 ms
+
+### 2026-12-18 · qa-engineer · T-061 (revision: configurable target + container run)
+- Work: env.ts (BASE_URL/API_URL/MOCK_URL/CI), cookie domain from base URL host, preflight (/health 60s, mock 5s), CI mode, README local/container/CI sections
+- Files: e2e/src/env.ts, e2e/src/session-file.ts, e2e/src/fixtures.ts, e2e/src/global-setup.ts, e2e/src/global-teardown.ts, e2e/playwright.config.ts, e2e/.env.example, e2e/README.md
+- Deliverables: code + docs
+- Verification: tsc exit 0, --list 79 (PM re-ran: same). No live run (docker daemon down)
+- Issues found: mock-llm has no host port mapping in e2e/mock/docker-compose.e2e.yaml → preflight would fail vs containers
+- Follow-up: backend-developer adds ports 9100:9100 (with T-060 revision)
+- Cost: 76973 tokens / 7 tool uses / 53418 ms
+
+### 2026-12-18 · backend-developer · T-059 (revision 2)
+- Work: mock-llm publishes :9100; service-docker-compose.yaml reverted to HEAD, .env made optional only in the e2e override via `env_file: !override` (CR-021 F1, Compose >= 2.24); history-marker test (F2)
+- Files: e2e/mock/docker-compose.e2e.yaml, e2e/mock/mock_llm.py:31-33, e2e/mock/test_mock_llm.py:276
+- Deliverables: code + test
+- Verification: pytest e2e/mock → 13 passed (PM re-ran: 13 passed); ruff clean; merged config exit 0 with and without backend/app/.env (PM re-ran with .env: exit 0); `git diff service-docker-compose.yaml` empty (PM confirmed). Image build/run not run (docker down)
+- Issues found: none; F3 (digest pin) open, F4 → T-062
+- Follow-up: backend-code-reviewer re-review (T-060)
+- Cost: 91263 tokens / 15 tool uses / 81750 ms
+
+
+### 2026-12-18 · pm (main session) · T-061, T-062, T-063, T-065
+- Work: first live E2E runs vs containers and fixes; delegated pytest refactor (T-063), CI workflow (T-062), upload 404 (T-065), review CR-023; fixed CR-023 F1/F3/F4 and three E2E test bugs directly
+- Files: `e2e/mock/docker-compose.e2e.yaml` (127.0.0.1 port, `QDRANT_API_KEY` mapping), `e2e/README.md`, `e2e/tests/documents.spec.ts` (docRow), `e2e/tests/my-page.spec.ts` (cost locator, pinned chat), `.github/workflows/ci.yml`, `.gitignore`
+- Deliverables: code + board updates
+- Verification: E2E run 4: 78 passed, 1 flaky (usage test) → fixed, 3/3 with --retries=0; `uv run pytest -q` 245 passed; mock 14 passed; ruff check/format clean (app + tests); eslint + build OK; e2e tsc OK; actionlint OK
+- Issues found: e5-large (2.1 GB) loaded at import in api/worker/pytest (cold start ~2 min) — not changed; dev DB e5 collections slow unpinned chats locally
+- Follow-up: commit + push to get a real GitHub CI run (T-062)
+- Cost: n/a (main session); subagents: T-062 111017 tokens / 31 tool uses / 276s; T-063 315144 / 74 / 894s; T-065 97266 / 18 / 117s; CR-023 97092 / 21 / 150s

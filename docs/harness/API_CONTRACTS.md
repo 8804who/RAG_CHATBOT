@@ -25,7 +25,7 @@
 | POST | `/collections` | ✔ | `CreateQdrantCollectionRequest` | 201 | 400 model/dimension mismatch, 409 duplicate |
 | PATCH | `/collections/{name}` | ✔ | `UpdateQdrantCollectionRequest` | 200 | 404 |
 | DELETE | `/collections/{name}` | ✔ | – | 204 | 404 |
-| POST | `/collections/{name}/documents` | ✔ | `IngestDocumentRequest` (`filename`, `content` — JSON text, not multipart) | 202 `UploadAcceptedResponse` | 400 |
+| POST | `/collections/{name}/documents` | ✔ | `IngestDocumentRequest` (`filename`, `content` — JSON text, not multipart) | 202 `UploadAcceptedResponse` | 404 collection missing (checked before any status row or Kafka message), 422 empty `filename`/`content` |
 | GET | `/collections/{name}/documents` | ✔ | – | `DocumentsResponse` | 404 |
 | GET | `/collections/{name}/documents/{document_id}/status` | ✔ | – | `DocumentStatusResponse` | 404 |
 | GET | `/collections/{name}/documents/{document_id}/chunks` | ✔ | – | `DocumentChunksResponse` | 404 |

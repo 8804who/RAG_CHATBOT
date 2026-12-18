@@ -44,6 +44,9 @@ async def ingest_document(
     Response Body:
         document_id: 생성된 문서 id
         status: 접수 상태(UPLOADED)
+
+    Error Response:
+        collection이 존재하지 않을 경우: (404 Not Found, "해당 collection이 존재하지 않습니다")
     """
     return await document_service.accept_upload(
         db=db,

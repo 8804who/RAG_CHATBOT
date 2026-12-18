@@ -29,24 +29,43 @@ from services.agent.agent_orchestrator import _shielded
 _CREATED_AT = datetime(2026, 11, 26, 12, 0, tzinfo=UTC)
 
 
+_STREAM_URL = "/api/v1/chats/c1/messages/stream"
+_SERVICE_ERRORS = [
+    (ChatNotFoundError, 404),
+    (ChatAccessDeniedError, 403),
+    (ChatTurnInProgressError, 409),
+]
+_SERVICE_ERROR_IDS = ["missing_chat", "other_users_chat", "turn_in_progress"]
+
+
 @pytest.fixture
-def orchestrator() -> Iterator[AsyncMock]:
-    """채팅 오케스트레이터·DB 세션·현재 사용자를 대역으로 바꾼 앱 의존성."""
+def orchestrator(requester: User) -> Iterator[AsyncMock]:
+    """
+    채팅 오케스트레이터·DB 세션·현재 사용자를 대역으로 바꾼 앱 의존성 등록
+
+    Returns:
+        AsyncMock: 오케스트레이터 대역(테스트 종료 시 override 해제)
+    """
     fake = AsyncMock()
 
-    async def fake_db():
+    async def fake_db() -> AsyncIterator[AsyncMock]:
         yield AsyncMock()
 
     app.dependency_overrides[get_chat_orchestrator] = lambda: fake
     app.dependency_overrides[get_db_session] = fake_db
-    app.dependency_overrides[get_current_user] = lambda: User(
-        id=1, google_sub="sub", email="a@b.com"
-    )
+    app.dependency_overrides[get_current_user] = lambda: requester
     yield fake
     app.dependency_overrides.clear()
 
 
+@pytest.fixture
+def client() -> TestClient:
+    """lifespan 없이 앱에 붙는 테스트 클라이언트."""
+    return TestClient(app)
+
+
 def _message(role: str, content: str, citations: list | None) -> ChatMessage:
+    """저장된 채팅 메시지 1건 생성."""
     return ChatMessage(
         chat_id="c1",
         role=role,
@@ -56,7 +75,7 @@ def _message(role: str, content: str, citations: list | None) -> ChatMessage:
     )
 
 
-def test_get_messages_success_with_oldest_first_history(orchestrator):
+def test_get_messages_success_with_oldest_first_history(client, orchestrator):
     """
     채팅 이력 조회(성공)
 
@@ -79,7 +98,7 @@ def test_get_messages_success_with_oldest_first_history(orchestrator):
         ],
     )
 
-    response = TestClient(app).get("/api/v1/chats/c1/messages")
+    response = client.get("/api/v1/chats/c1/messages")
 
     assert response.status_code == 200
     body = response.json()
@@ -92,7 +111,7 @@ def test_get_messages_success_with_oldest_first_history(orchestrator):
     assert orchestrator.get_messages.call_args.kwargs["chat_id"] == "c1"
 
 
-def test_get_messages_failed_with_missing_chat(orchestrator):
+def test_get_messages_failed_with_missing_chat(client, orchestrator):
     """
     채팅 이력 조회(실패) - 존재하지 않는 채팅
 
@@ -106,12 +125,12 @@ def test_get_messages_failed_with_missing_chat(orchestrator):
         message="해당 채팅이 존재하지 않습니다", code_path="p"
     )
 
-    response = TestClient(app).get("/api/v1/chats/missing/messages")
+    response = client.get("/api/v1/chats/missing/messages")
 
     assert response.status_code == 404
 
 
-def test_get_messages_failed_with_other_users_chat(orchestrator):
+def test_get_messages_failed_with_other_users_chat(client, orchestrator):
     """
     채팅 이력 조회(실패) - 다른 사용자의 채팅
 
@@ -125,32 +144,53 @@ def test_get_messages_failed_with_other_users_chat(orchestrator):
         message="해당 채팅에 접근할 권한이 없습니다", code_path="p"
     )
 
-    response = TestClient(app).get("/api/v1/chats/c1/messages")
+    response = client.get("/api/v1/chats/c1/messages")
 
     assert response.status_code == 403
 
 
-def test_send_message_failed_with_turn_in_progress(orchestrator):
+@pytest.mark.parametrize(
+    ("error", "expected_status"), _SERVICE_ERRORS, ids=_SERVICE_ERROR_IDS
+)
+def test_send_message_failed_with_service_error(
+    client, orchestrator, error, expected_status
+):
     """
-    메시지 전송(실패) - 같은 채팅의 이전 턴 진행 중
+    메시지 전송(실패) - 없는 채팅 / 남의 채팅 / 같은 채팅의 이전 턴 진행 중
 
     입력 데이터
-        - POST /api/v1/chats/c1/messages, 오케스트레이터가 ChatTurnInProgressError
+        - POST /api/v1/chats/c1/messages, 오케스트레이터가 각 예외
 
     예상 출력 데이터
-        - 409, detail = 사용자용 안내 문구
+        - 각각 404 / 403 / 409, detail = 사용자용 안내 문구
     """
-    orchestrator.send_message.side_effect = ChatTurnInProgressError(
-        message=ChatTurnInProgressError.response_message, code_path="p"
+    orchestrator.send_message.side_effect = error(
+        message=error.response_message, code_path="p"
     )
 
-    response = TestClient(app).post("/api/v1/chats/c1/messages", json={"query": "질문"})
+    response = client.post("/api/v1/chats/c1/messages", json={"query": "질문"})
 
-    assert response.status_code == 409
-    assert response.json()["detail"] == ChatTurnInProgressError.response_message
+    assert response.status_code == expected_status
+    assert response.json()["detail"] == error.response_message
 
 
-def test_send_message_success_with_answer(orchestrator):
+def test_send_message_failed_with_invalid_body(client, orchestrator):
+    """
+    메시지 전송(실패) - 요청 본문 검증 실패
+
+    입력 데이터
+        - POST /api/v1/chats/c1/messages, 본문 {}
+
+    예상 출력 데이터
+        - 422, 오케스트레이터 미호출
+    """
+    response = client.post("/api/v1/chats/c1/messages", json={})
+
+    assert response.status_code == 422
+    orchestrator.send_message.assert_not_awaited()
+
+
+def test_send_message_success_with_answer(client, orchestrator):
     """
     메시지 전송(성공)
 
@@ -162,13 +202,13 @@ def test_send_message_success_with_answer(orchestrator):
     """
     orchestrator.send_message.return_value = ChatTurnResult(content="답변")
 
-    response = TestClient(app).post("/api/v1/chats/c1/messages", json={"query": "질문"})
+    response = client.post("/api/v1/chats/c1/messages", json={"query": "질문"})
 
     assert response.status_code == 200
     assert response.json() == {"role": "assistant", "content": "답변", "citations": []}
 
 
-def test_list_chats_success_with_summaries(orchestrator):
+def test_list_chats_success_with_summaries(client, orchestrator):
     """
     채팅 목록 조회(성공)
 
@@ -198,7 +238,7 @@ def test_list_chats_success_with_summaries(orchestrator):
         ),
     ]
 
-    response = TestClient(app).get("/api/v1/chats")
+    response = client.get("/api/v1/chats")
 
     assert response.status_code == 200
     chats = response.json()["chats"]
@@ -211,7 +251,7 @@ def test_list_chats_success_with_summaries(orchestrator):
     assert orchestrator.list_chats.call_args.kwargs["requester"].id == 1
 
 
-def test_list_chats_success_with_no_chats(orchestrator):
+def test_list_chats_success_with_no_chats(client, orchestrator):
     """
     채팅 목록 조회(성공) - 채팅 없음
 
@@ -223,13 +263,13 @@ def test_list_chats_success_with_no_chats(orchestrator):
     """
     orchestrator.list_chats.return_value = []
 
-    response = TestClient(app).get("/api/v1/chats")
+    response = client.get("/api/v1/chats")
 
     assert response.status_code == 200
     assert response.json() == {"chats": []}
 
 
-def test_list_chats_failed_with_unauthenticated(orchestrator):
+def test_list_chats_failed_with_unauthenticated(client, orchestrator):
     """
     채팅 목록 조회(실패) - 세션 쿠키 없음
 
@@ -241,13 +281,13 @@ def test_list_chats_failed_with_unauthenticated(orchestrator):
     """
     app.dependency_overrides.pop(get_current_user)
 
-    response = TestClient(app).get("/api/v1/chats")
+    response = client.get("/api/v1/chats")
 
     assert response.status_code == 401
     orchestrator.list_chats.assert_not_awaited()
 
 
-def test_delete_chat_success_with_no_content(orchestrator):
+def test_delete_chat_success_with_no_content(client, orchestrator):
     """
     채팅 삭제(성공)
 
@@ -259,7 +299,7 @@ def test_delete_chat_success_with_no_content(orchestrator):
     """
     orchestrator.delete_chat.return_value = None
 
-    response = TestClient(app).delete("/api/v1/chats/c1")
+    response = client.delete("/api/v1/chats/c1")
 
     assert response.status_code == 204
     assert response.content == b""
@@ -268,14 +308,11 @@ def test_delete_chat_success_with_no_content(orchestrator):
 
 
 @pytest.mark.parametrize(
-    ("error", "expected_status"),
-    [
-        (ChatNotFoundError, 404),
-        (ChatAccessDeniedError, 403),
-        (ChatTurnInProgressError, 409),
-    ],
+    ("error", "expected_status"), _SERVICE_ERRORS, ids=_SERVICE_ERROR_IDS
 )
-def test_delete_chat_failed_with_service_error(orchestrator, error, expected_status):
+def test_delete_chat_failed_with_service_error(
+    client, orchestrator, error, expected_status
+):
     """
     채팅 삭제(실패) - 없는 채팅 / 남의 채팅 / 턴 진행 중
 
@@ -289,22 +326,20 @@ def test_delete_chat_failed_with_service_error(orchestrator, error, expected_sta
         message=error.response_message, code_path="p"
     )
 
-    response = TestClient(app).delete("/api/v1/chats/c1")
+    response = client.delete("/api/v1/chats/c1")
 
     assert response.status_code == expected_status
     assert response.json()["detail"] == error.response_message
 
 
-_STREAM_URL = "/api/v1/chats/c1/messages/stream"
-
-
 async def _events(*events: ChatStreamEvent) -> AsyncIterator[ChatStreamEvent]:
+    """주어진 이벤트를 차례로 내는 오케스트레이터 스트림 대역."""
     for event in events:
         yield event
 
 
 def _sse(text: str) -> list[tuple[str, dict]]:
-    """SSE 본문을 (event, data JSON) 목록으로 파싱"""
+    """SSE 본문을 (event, data JSON) 목록으로 파싱."""
     frames = []
     for block in text.strip().split("\n\n"):
         fields = dict(line.split(": ", 1) for line in block.splitlines())
@@ -312,7 +347,7 @@ def _sse(text: str) -> list[tuple[str, dict]]:
     return frames
 
 
-def test_stream_message_success_with_tokens_then_done(orchestrator):
+def test_stream_message_success_with_tokens_then_done(client, orchestrator):
     """
     메시지 스트리밍(성공)
 
@@ -334,7 +369,7 @@ def test_stream_message_success_with_tokens_then_done(orchestrator):
         ChatStreamEvent(event="done", result=result),
     )
 
-    response = TestClient(app).post(_STREAM_URL, json={"query": "질문"})
+    response = client.post(_STREAM_URL, json={"query": "질문"})
 
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/event-stream")
@@ -370,7 +405,7 @@ def test_stream_message_success_with_tokens_then_done(orchestrator):
     )
 
 
-def test_stream_message_failed_with_error_event(orchestrator):
+def test_stream_message_failed_with_error_event(client, orchestrator):
     """
     메시지 스트리밍(실패) - 스트림 도중 실패
 
@@ -385,7 +420,7 @@ def test_stream_message_failed_with_error_event(orchestrator):
         ChatStreamEvent(event="error", content="일시적으로 장애가 발생하였습니다."),
     )
 
-    response = TestClient(app).post(_STREAM_URL, json={"query": "질문"})
+    response = client.post(_STREAM_URL, json={"query": "질문"})
 
     assert response.status_code == 200
     assert _sse(response.text) == [
@@ -395,15 +430,10 @@ def test_stream_message_failed_with_error_event(orchestrator):
 
 
 @pytest.mark.parametrize(
-    ("error", "expected_status"),
-    [
-        (ChatNotFoundError, 404),
-        (ChatAccessDeniedError, 403),
-        (ChatTurnInProgressError, 409),
-    ],
+    ("error", "expected_status"), _SERVICE_ERRORS, ids=_SERVICE_ERROR_IDS
 )
 def test_stream_message_failed_with_pre_stream_error(
-    orchestrator, error, expected_status
+    client, orchestrator, error, expected_status
 ):
     """
     메시지 스트리밍(실패) - 스트림 시작 전 검증 실패는 일반 JSON 오류
@@ -418,14 +448,14 @@ def test_stream_message_failed_with_pre_stream_error(
         message=error.response_message, code_path="p"
     )
 
-    response = TestClient(app).post(_STREAM_URL, json={"query": "질문"})
+    response = client.post(_STREAM_URL, json={"query": "질문"})
 
     assert response.status_code == expected_status
     assert response.headers["content-type"] == "application/json"
     assert response.json() == {"detail": error.response_message}
 
 
-def test_stream_message_failed_with_invalid_body(orchestrator):
+def test_stream_message_failed_with_invalid_body(client, orchestrator):
     """
     메시지 스트리밍(실패) - 요청 본문 검증 실패
 
@@ -435,7 +465,7 @@ def test_stream_message_failed_with_invalid_body(orchestrator):
     예상 출력 데이터
         - 422 JSON, 오케스트레이터 미호출
     """
-    response = TestClient(app).post(_STREAM_URL, json={})
+    response = client.post(_STREAM_URL, json={})
 
     assert response.status_code == 422
     orchestrator.stream_message.assert_not_called()

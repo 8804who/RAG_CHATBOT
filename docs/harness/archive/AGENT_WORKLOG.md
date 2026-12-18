@@ -370,3 +370,47 @@
 - Follow-up: none blocking
 - Cost: 40969 tokens / 9 tool uses / 59s
 
+### 2026-11-28 · system-architect · T-045
+- Work: approved PM's SSE streaming contract with amendments (lock owned/released by the stream generator, TTL ceiling if client drops before first chunk; explicit `stream_usage=True` on ChatOpenAI); recorded D-018
+- Files: `docs/harness/DECISION_LOG.md` (D-018), `docs/harness/API_CONTRACTS.md` (endpoint row, SSE note, change history)
+- Deliverables: D-018 (PM accepted 2026-11-28)
+- Verification: docs only; checked installed FastAPI 0.136.3 / Starlette 1.3.0 / uvicorn source for session lifetime and disconnect handling (as reported). No tests run
+- Issues found: streamed calls log status 200 and header-time duration in ApiCallLogMiddleware (known limit in D-018)
+- Follow-up: T-046 must test disconnect → rollback through the real middleware stack
+- Cost: 55606 tokens / 13 tool uses / 145s
+
+### 2026-12-18 · backend-code-reviewer · T-051
+- Work: whole-repo design-quality review of `backend/app` (readability, reusability, architecture, OOP)
+- Files: none edited (read-only)
+- Deliverables: 25 ranked findings in the session report → board tasks T-052..T-055
+- Verification: static read only; ruff/pytest not run; graph index stale, findings checked against source. Main session re-checked 4 hard violations via grep/sed
+- Issues found: none filed as KI (design debt tracked as T-052..T-055)
+- Follow-up: backend-developer T-052 first
+- Cost: 123357 tokens / 17 tool uses / 57s
+
+### 2026-12-18 · frontend-code-reviewer · T-051
+- Work: whole-repo design-quality review of `frontend/src`
+- Files: none edited (read-only)
+- Deliverables: 20 ranked findings in the session report → board tasks T-056..T-058
+- Verification: static read only; build/lint not run
+- Issues found: none filed as KI. Finding #18 (Korean comment in `EditCollectionForm.tsx:51` "breaks English-only convention") not adopted: CLAUDE.md says comments are Korean
+- Follow-up: frontend-developer T-056 first
+- Cost: 80639 tokens / 6 tool uses / 33s
+
+### 2026-12-18 · backend-code-reviewer · T-060
+- Work: review of T-059 mock + container setup
+- Files: e2e/mock/*, service-docker-compose.yaml (read-only)
+- Deliverables: CR-021
+- Verification: `PYTHONPATH=. uv run pytest ../../e2e/mock -q` → 12 passed; live uvicorn + ChatOpenAI repro: default stream parses, stream-cut → APIConnectionError in 0.01s (no hang), llm-500 → error 1.2s. compose config / image build not run (docker down)
+- Issues found: CR-021 F1–F5 (minor, none blocking)
+- Follow-up: backend-developer revision 2 (F1, F2, mock port); F4 → T-062
+- Cost: 79789 tokens / 15 tool uses / 245103 ms
+
+### 2026-12-18 · backend-code-reviewer · T-060 (re-review)
+- Work: re-review of T-059 revision 2
+- Files: e2e/mock/docker-compose.e2e.yaml, e2e/mock/test_mock_llm.py
+- Deliverables: CR-022
+- Verification: offline merged `docker compose ... config` (env merge checked by key name); pytest e2e/mock → 13 passed. Image build/run not run (docker down)
+- Issues found: CR-022 N1 (minor, port bind), N2 (nit, Compose >= 2.24)
+- Follow-up: N1/N2 → T-062
+- Cost: 59732 tokens / 6 tool uses / 36215 ms

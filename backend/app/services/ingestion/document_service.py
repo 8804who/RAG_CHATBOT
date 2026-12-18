@@ -6,8 +6,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from clients import KafkaProducerClient
 from core.constants import DOCUMENT_LOG_STATUS_FAILED, DOCUMENT_LOG_STATUS_SUCCESS
+from exceptions.vector_db import CollectionNotFoundError
 from models import DocumentOperation, DocumentProgressStatus
-from repositories import DocumentStatusRepository, LogRepository
+from repositories import (
+    CollectionMetadataRepository,
+    DocumentStatusRepository,
+    LogRepository,
+)
 from repositories.vector_db import QdrantRepository
 from schemes.dto.document import DocumentChunk, DocumentSummary
 from schemes.events import TOPIC_DOCUMENTS_UPLOADED, DocumentUploadedEvent
@@ -26,11 +31,13 @@ class DocumentService:
     def __init__(
         self,
         qdrant_repository: QdrantRepository,
+        collection_meta_repository: CollectionMetadataRepository,
         kafka_producer: KafkaProducerClient,
         document_status_repository: DocumentStatusRepository,
         log_repository: LogRepository,
     ) -> None:
         self._qdrant_repository = qdrant_repository
+        self._collection_meta_repository = collection_meta_repository
         self._kafka_producer = kafka_producer
         self._document_status_repository = document_status_repository
         self._log_repository = log_repository
@@ -57,7 +64,20 @@ class DocumentService:
 
         Returns:
             DocumentProgressStatus: 생성된 문서 상태 레코드(document_id·status 보유)
+
+        Raises:
+            CollectionNotFoundError: 컬렉션(임베딩 매핑)이 없을 때. 레코드·발행 없음
         """
+        meta = await self._collection_meta_repository.get_collection_metadata(
+            db, collection_name
+        )
+        if meta is None:
+            logger.warning("업로드 거부(컬렉션 없음): collection=%s", collection_name)
+            raise CollectionNotFoundError(
+                message=CollectionNotFoundError.response_message,
+                code_path="document_service-accept_upload-error",
+            )
+
         document_id = uuid4().hex
         record = await self._document_status_repository.create(
             db,
