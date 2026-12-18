@@ -5,6 +5,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from core.config import config
+from exceptions.document import CollectionMetaNotFoundError
+from exceptions.vector_db import CollectionNotFoundError
 from schemes.dto.retrieval import RetrievedChunk
 from schemes.responses import ChatUsageStat, EmbeddingUsageStat, UsageStatsResponse
 from services.agent.tools import (
@@ -211,6 +213,122 @@ class TestBuildRetrievalTool:
             asyncio.run(tool.ainvoke({"query": "질문"}))
 
         assert session_factory.open_count == 0
+
+    def test_build_retrieval_tool_failed_with_unknown_routed_collection(
+        self, session_factory, retrieval_service, meta_repository
+    ):
+        """
+        문서 검색 도구 호출(실패) - 모델이 카탈로그에 없는 컬렉션 이름을 고름
+
+        입력 데이터
+            - 등록 컬렉션 docs, papers / 도구 호출 collection_name = "nope"
+
+        예상 출력 데이터
+            - 예외 대신 모델에 돌려줄 오류 문자열(잘못된 이름 + 가능한 이름 목록)
+            - retrieve 호출 없음
+        """
+        meta_repository.list_all.return_value = [
+            MagicMock(collection_name="docs", description=None),
+            MagicMock(collection_name="papers", description=None),
+        ]
+        tool = asyncio.run(
+            build_retrieval_tool(
+                session_factory, retrieval_service, meta_repository, None
+            )
+        )
+
+        result = asyncio.run(tool.ainvoke({"collection_name": "nope", "query": "질문"}))
+
+        assert result == (
+            "검색 실패: 'nope' 컬렉션이 없습니다. "
+            "collection_name은 다음 중 하나여야 합니다: docs, papers"
+        )
+        retrieval_service.retrieve.assert_not_awaited()
+
+    def test_build_retrieval_tool_failed_with_empty_catalog(
+        self, session_factory, retrieval_service, meta_repository
+    ):
+        """
+        문서 검색 도구 호출(실패) - 등록된 컬렉션이 하나도 없음(CI의 빈 DB)
+
+        입력 데이터
+            - list_all = [] / 도구 호출 collection_name = ""
+
+        예상 출력 데이터
+            - 검색할 컬렉션이 없다는 오류 문자열, retrieve 호출 없음
+        """
+        meta_repository.list_all.return_value = []
+        tool = asyncio.run(
+            build_retrieval_tool(
+                session_factory, retrieval_service, meta_repository, None
+            )
+        )
+
+        result = asyncio.run(tool.ainvoke({"collection_name": "", "query": "질문"}))
+
+        assert result == (
+            "검색 실패: '' 컬렉션이 없습니다. 검색할 수 있는 컬렉션이 없습니다"
+        )
+        retrieval_service.retrieve.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            CollectionMetaNotFoundError(message="meta 없음", code_path="test"),
+            CollectionNotFoundError(message="qdrant 없음", code_path="test"),
+        ],
+    )
+    def test_build_retrieval_tool_failed_with_collection_deleted_mid_chat(
+        self, session_factory, retrieval_service, meta_repository, error
+    ):
+        """
+        문서 검색 도구 호출(실패) - 도구 생성 후 호출 전에 컬렉션이 삭제됨
+
+        입력 데이터
+            - 등록 컬렉션 docs / 호출 시 retrieve가 컬렉션 없음 예외
+
+        예상 출력 데이터
+            - 예외 대신 컬렉션이 삭제됐다는 오류 문자열, 세션은 닫힘
+        """
+        meta_repository.list_all.return_value = [
+            MagicMock(collection_name="docs", description=None)
+        ]
+        retrieval_service.retrieve.side_effect = error
+        tool = asyncio.run(
+            build_retrieval_tool(
+                session_factory, retrieval_service, meta_repository, None
+            )
+        )
+
+        result = asyncio.run(tool.ainvoke({"collection_name": "docs", "query": "질문"}))
+
+        assert result == "검색 실패: 'docs' 컬렉션이 삭제되었습니다"
+        assert session_factory.open_count == 0
+
+    def test_build_retrieval_tool_failed_with_routed_unexpected_error(
+        self, session_factory, retrieval_service, meta_repository
+    ):
+        """
+        문서 검색 도구 호출(실패) - 컬렉션 없음 외의 검색 오류는 그대로 전파
+
+        입력 데이터
+            - 등록 컬렉션 docs / 호출 시 retrieve가 RuntimeError
+
+        예상 출력 데이터
+            - RuntimeError 전파
+        """
+        meta_repository.list_all.return_value = [
+            MagicMock(collection_name="docs", description=None)
+        ]
+        retrieval_service.retrieve.side_effect = RuntimeError("qdrant down")
+        tool = asyncio.run(
+            build_retrieval_tool(
+                session_factory, retrieval_service, meta_repository, None
+            )
+        )
+
+        with pytest.raises(RuntimeError):
+            asyncio.run(tool.ainvoke({"collection_name": "docs", "query": "질문"}))
 
 
 class TestBuildCalculatorTool:

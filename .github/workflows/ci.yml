@@ -11,16 +11,8 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  # Only supersede PR runs; every push to main runs to completion (and saves the model cache).
+  # Only supersede PR runs; every push to main runs to completion (and saves the caches).
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
-env:
-  # Same layout as the containers (service-docker-compose.yaml): no symlinks, or onnxruntime
-  # rejects e5-large's external data ("escapes model directory"). Shared by pytest and e2e.
-  HF_HUB_DISABLE_SYMLINKS: "1"
-  HF_HUB_DISABLE_XET: "1"
-  # Bump when the fastembed models in backend/app/core/model_config change.
-  FASTEMBED_CACHE_KEY: fastembed-e5-large-v1
 
 jobs:
   lint:
@@ -90,18 +82,13 @@ jobs:
           enable-cache: true
           cache-dependency-glob: backend/app/uv.lock
 
-      # Importing core/model_config/embedding_model_config.py downloads
-      # intfloat/multilingual-e5-large (~2.1 GB). This job owns saving the cache; e2e restores it.
-      - uses: actions/cache@v6
-        with:
-          path: ~/.cache/fastembed
-          key: ${{ env.FASTEMBED_CACHE_KEY }}
-
+      # fastembed models load lazily on the first embed call and every test mocks them,
+      # so pytest downloads no model.
       - name: backend pytest
         working-directory: backend/app
         run: |
           uv sync --frozen
-          FASTEMBED_CACHE_PATH="$HOME/.cache/fastembed" uv run pytest
+          uv run pytest
 
       - name: mock LLM pytest
         working-directory: e2e/mock
@@ -121,12 +108,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Free disk space
-        run: |
-          df -h /
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          df -h /
-
       - name: Docker Compose version (override needs >= 2.24 for !override)
         run: docker compose version
 
@@ -141,37 +122,41 @@ jobs:
           REDIS_PASSWORD=${REDIS_PASSWORD}
           EOF
 
-      - name: Restore fastembed cache
-        id: fastembed
-        uses: actions/cache/restore@v6
-        with:
-          path: ~/.cache/fastembed
-          key: ${{ env.FASTEMBED_CACHE_KEY }}
-
-      # Pre-fill the compose volume so api/ingest-worker skip the 2 GB download at import.
-      # Labels make Compose treat it as its own volume (no "not created by Compose" warning).
-      - name: Seed fastembed volume
-        if: steps.fastembed.outputs.cache-hit == 'true'
-        run: |
-          docker volume create \
-            --label com.docker.compose.project=rag_chatbot_service \
-            --label com.docker.compose.volume=fastembed_cache \
-            rag_chatbot_service_fastembed_cache
-          docker run --rm \
-            -v rag_chatbot_service_fastembed_cache:/cache \
-            -v "$HOME/.cache/fastembed":/src:ro \
-            busybox:1.37 sh -c 'cp -a /src/. /cache/ && chown -R 10001:10001 /cache'
-
       - name: Start infra
         run: docker compose -f system-docker-compose.yaml up -d postgres redis qdrant kafka
 
-      # --env-file is required: it fills QDRANT_API_KEY in the e2e override (else Qdrant 401).
-      - name: Start service stack
-        run: docker compose --env-file docker.env -f service-docker-compose.yaml -f e2e/mock/docker-compose.e2e.yaml up -d --build
+      # docker-container builder: needed to export layers to the GitHub Actions cache.
+      - uses: docker/setup-buildx-action@v4
 
+      # Bake reads the compose files directly (it parses !override and ignores env_file, so no
+      # --env-file here). api and ingest-worker share the rag_chatbot_backend image: build it once.
+      # One gha scope per image, or the targets overwrite each other's cache.
+      - name: Build images (layer cache)
+        uses: docker/bake-action@v7
+        with:
+          source: .
+          files: |
+            service-docker-compose.yaml
+            e2e/mock/docker-compose.e2e.yaml
+          targets: api,frontend,mock-llm
+          load: true
+          set: |
+            api.cache-from=type=gha,scope=backend
+            api.cache-to=type=gha,mode=max,scope=backend
+            frontend.cache-from=type=gha,scope=frontend
+            frontend.cache-to=type=gha,mode=max,scope=frontend
+            mock-llm.cache-from=type=gha,scope=mock-llm
+            mock-llm.cache-to=type=gha,mode=max,scope=mock-llm
+
+      # --env-file is required: it fills QDRANT_API_KEY in the e2e override (else Qdrant 401).
+      # No --build: every image was loaded by the Bake step above.
+      - name: Start service stack
+        run: docker compose --env-file docker.env -f service-docker-compose.yaml -f e2e/mock/docker-compose.e2e.yaml up -d
+
+      # Nothing downloads at import any more, so the api answers within seconds of starting.
       - name: Wait for api and frontend
         run: |
-          timeout 600 bash -c 'until curl -sf localhost:8000/health; do sleep 5; done'
+          timeout 180 bash -c 'until curl -sf localhost:8000/health; do sleep 2; done'
           timeout 60 bash -c 'until curl -sf localhost:5173 > /dev/null; do sleep 2; done'
 
       - uses: actions/setup-node@v7
@@ -179,6 +164,13 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: e2e/package-lock.json
+
+      - name: Cache Playwright browsers
+        id: playwright-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('e2e/package-lock.json') }}
 
       - name: Playwright
         working-directory: e2e
@@ -188,9 +180,15 @@ jobs:
           E2E_MOCK_URL: http://localhost:9100
           POSTGRES_HOST: localhost
           POSTGRES_PORT: "5432"
+          BROWSERS_CACHED: ${{ steps.playwright-cache.outputs.cache-hit }}
+        # The cache holds the browser only; its apt dependencies are reinstalled on every run.
         run: |
           npm ci
-          npx playwright install --with-deps chromium
+          if [ "$BROWSERS_CACHED" = "true" ]; then
+            npx playwright install-deps chromium
+          else
+            npx playwright install --with-deps chromium
+          fi
           npx playwright test
 
       - name: Container logs

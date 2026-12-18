@@ -971,6 +971,44 @@ class TestSendMessage:
         ]
         assert saved_answers == ["첫 답변", "셋째 답변"]
 
+    def test_send_message_success_with_unknown_collection_on_empty_catalog(
+        self, real_graph_orchestrator, deps, requester
+    ):
+        """
+        메시지 전송(성공) - 컬렉션 미고정 채팅, 빈 카탈로그에서 모델이 없는 컬렉션 선택(CI 재현)
+
+        입력 데이터
+            - 채팅 collection_name = None, 카탈로그 list_all = []
+            - 모델 1차: search_documents(collection_name="") tool_call, 2차: "최종 답변"
+            - retrieve는 실제처럼 CollectionMetaNotFoundError(호출되면 안 됨)
+
+        예상 출력 데이터
+            - 턴 성공, 답변 "최종 답변", retrieve 호출 없음
+            - 스레드의 도구 결과는 "검색 실패: ..." 문자열
+        """
+        deps["chat_repository"].get_chat.return_value = _chat(collection_name=None)
+        deps["collection_meta_repository"].list_all.return_value = []
+        deps["retrieval_service"].retrieve.side_effect = CollectionMetaNotFoundError(
+            message="meta 없음", code_path="test"
+        )
+        tool_call = _search_tool_call()
+        tool_call["args"] = {"collection_name": "", "query": "q"}
+        orchestrator = real_graph_orchestrator(
+            [
+                AIMessage(content="", tool_calls=[tool_call]),
+                AIMessage(content="최종 답변"),
+            ]
+        )
+
+        result = _send(orchestrator, requester)
+        thread = asyncio.run(_thread_messages(deps["checkpointer"]))
+
+        assert result.content == "최종 답변"
+        deps["retrieval_service"].retrieve.assert_not_awaited()
+        tool_results = [m.content for m in thread if isinstance(m, ToolMessage)]
+        assert len(tool_results) == 1
+        assert tool_results[0].startswith("검색 실패: '' 컬렉션이 없습니다")
+
     def test_send_message_failed_with_cancel_mid_tool_call_rolls_back(
         self, real_graph_orchestrator, deps, hanging_retrieval, requester
     ):

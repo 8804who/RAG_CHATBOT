@@ -39,6 +39,8 @@ services:
 
   frontend:
     build: ./frontend
+    # CI는 Bake로 미리 빌드해 이 이름으로 로드한 뒤 --build 없이 띄운다.
+    image: rag_chatbot_frontend
     container_name: frontend
     restart: unless-stopped
     ports:

@@ -14,12 +14,11 @@ backend-developer).
 
 - Node 24 (same as CI), `cd e2e && npm install && npx playwright install chromium`.
 - `e2e/.env` (copy `.env.example`; Postgres creds match `docker.env`).
-- One-time downloads (first run needs internet): the api and the ingest worker each load
-  `intfloat/multilingual-e5-large` (~2 GB) at import time
-  (`backend/app/core/model_config/embedding_model_config.py`), even though tests never select
-  it; a cold api container took ~2 min to pass `/health`. fastembed also fetches the sparse
-  `Qdrant/bm25` model on first ingest. Dense embeddings in tests use `text-embedding-3-small`
-  via the mock.
+- Downloads: fastembed models load lazily on their first embed call, so nothing downloads at
+  import and the api passes `/health` in ~15 s even with an empty cache. Tests never select
+  `intfloat/multilingual-e5-large` (~2 GB); dense embeddings use `text-embedding-3-small` via
+  the mock. The sparse `Qdrant/bm25` model (small) is fetched on the first ingest or hybrid
+  search, so that run needs internet.
 
 ## Local dev stack
 
@@ -66,18 +65,21 @@ check. Set `E2E_MOCK_URL=` (empty) to skip that check.
 in parallel, then `e2e` (`needs` both).
 
 - `e2e` writes a dummy `docker.env` (gitignored; the infra file and the e2e override both read
-  it), starts only `postgres redis qdrant kafka`, then the service stack with
-  `--env-file docker.env`, waits up to 10 min for `/health` and `:5173`, and runs Playwright
-  with `CI=true` and the same Postgres creds.
+  it) and starts only `postgres redis qdrant kafka`. It builds the `api` (shared with
+  ingest-worker), `frontend` and `mock-llm` images with `docker/bake-action` straight from the
+  compose files, using the GitHub Actions layer cache (one scope per image), and loads them.
+  Then it runs `up -d` without `--build` and `--env-file docker.env`, waits up to 3 min for
+  `/health` and 60 s for `:5173`, and runs Playwright with `CI=true` and the same Postgres creds.
+- Playwright's Chromium is cached in `~/.cache/ms-playwright`, keyed on the
+  `e2e/package-lock.json` hash. On a hit only `playwright install-deps chromium` runs (the apt
+  packages aren't cached).
 - `CI` set: `forbidOnly`, 1 retry, `list` + `html` reporters (`open: never`), trace kept on
   failure. On failure the job dumps `docker compose logs` for api, ingest-worker and mock-llm
   and uploads `e2e/playwright-report` + `e2e/test-results` as the `playwright-report` artifact.
 - Global setup also polls `GET {E2E_API_URL}/health` for up to 60s (the api container runs
   alembic first) and fails clearly if the API or the mock (`/openapi.json`) is unreachable.
-- Model cost: the `pytest` job saves `~/.cache/fastembed` (e5-large, ~2.1 GB) to the Actions
-  cache (key `FASTEMBED_CACHE_KEY`, bump on model change); `e2e` restores it and seeds the
-  `rag_chatbot_service_fastembed_cache` volume. On a miss the containers download it (~2 min).
-  `Qdrant/bm25` is still fetched on the first ingest, and the Docker images build uncached.
+- No model cache: pytest mocks fastembed and downloads nothing; the containers only fetch
+  `Qdrant/bm25` on the first ingest.
 - The api container runs `alembic upgrade head`, so the migration files under
   `backend/app/migrations/versions/` must be in git for the CI stack to get a schema.
 
