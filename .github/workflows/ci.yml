@@ -121,6 +121,9 @@ jobs:
           QDRANT__SERVICE__API_KEY=${QDRANT_API_KEY_DUMMY}
           REDIS_PASSWORD=${REDIS_PASSWORD}
           EOF
+          # Bake ignores `env_file: !override` and still stats the base file's backend/app/.env
+          # (gitignored). An empty one satisfies it; `compose up` never reads it (override wins).
+          : > backend/app/.env
 
       - name: Start infra
         run: docker compose -f system-docker-compose.yaml up -d postgres redis qdrant kafka
