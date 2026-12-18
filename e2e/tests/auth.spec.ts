@@ -1,11 +1,14 @@
 import crypto from 'node:crypto'
 
+import type { Page } from '@playwright/test'
+
 import { clearSession, MAIN_USER, seedSession, sessionExists } from '../src/db'
 import { sessionCookie } from '../src/session-file'
 import { expect, test } from '../src/fixtures'
 
 const ANONYMOUS = { cookies: [], origins: [] }
 const PROTECTED = ['/chat', '/documents', '/collections', '/my']
+const mainNav = (page: Page) => page.getByRole('navigation', { name: 'Main' })
 
 test.describe('logged in (seeded session)', () => {
   test('shows the app shell with the signed-in user', async ({ page }) => {
@@ -32,7 +35,7 @@ test.describe('logged in (seeded session)', () => {
       ['My usage', 'My usage'],
       ['Chat', 'Chat'],
     ] as const) {
-      await page.getByRole('link', { name: label }).click()
+      await mainNav(page).getByRole('link', { name: label, exact: true }).click()
       await expect(page.getByRole('heading', { name: heading, level: 1 })).toBeVisible()
     }
   })
@@ -121,7 +124,8 @@ test.describe('logout', () => {
       await page.goto('/chat')
       await expect(page.getByText(MAIN_USER.email)).toBeVisible()
       await clearSession(s.token)
-      await page.getByRole('link', { name: 'Collections' }).click()
+      // Scoped: on an empty catalog the chat page also shows a "Collections" hint link.
+      await mainNav(page).getByRole('link', { name: 'Collections', exact: true }).click()
       // react-query retries a failing GET 3x (~7s backoff) before the error state.
       await expect(page.getByText('Could not load collections.')).toBeVisible({ timeout: 20_000 })
     } finally {
