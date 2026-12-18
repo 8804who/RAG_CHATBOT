@@ -59,6 +59,9 @@ API_CALL_STATUS_FAILED = "failed"
 # Prometheus 스크레이프 경로. /api 밖(루트)에 두어 외부 /api 프록시로 노출되지 않게 한다.
 METRICS_PATH = "/metrics"
 
+# OpenAPI 스키마 경로(FastAPI 기본값). None으로 끄면 /docs·/redoc도 함께 비활성화된다.
+OPENAPI_PATH = "/openapi.json"
+
 # API 호출 로그에서 제외할 경로(헬스체크·메트릭 스크레이프 등 인프라용, 사용자 API 호출이 아님)
 # LOG_INFRA_ENDPOINTS=True면 이 경로들도 로그를 남긴다.
 API_CALL_LOG_EXCLUDED_PATHS = frozenset({"/health", "/", METRICS_PATH})
@@ -81,3 +84,12 @@ AGENT_SYSTEM_PROMPT = (
     "확인 가능한 근거로만 답하고, 근거가 없으면 모른다고 답하세요. 답변에 사용한 "
     "근거는 [1], [2]처럼 대괄호 번호로 표시하세요."
 )
+
+# OAuth state/nonce용 Starlette 세션 쿠키(SessionMiddleware). 로그인 왕복(수 분)에만 쓰이므로
+# 기본 14일 대신 짧게 유지한다(CR-025 F6).
+OAUTH_STATE_COOKIE_NAME = "oauth_state"
+OAUTH_STATE_COOKIE_MAX_AGE_SECONDS = 600
+
+# Kafka 프로듀서 1건 요청 최대 바이트(aiokafka 기본값과 같은 1 MiB, 브로커 message.max.bytes 이하).
+# 프로듀서 설정과 업로드 사전 크기 검사(clients/kafka_client.py)가 이 값 하나를 공유한다.
+KAFKA_MAX_REQUEST_SIZE_BYTES = 1_048_576

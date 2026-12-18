@@ -16,7 +16,7 @@
 | Method | Path | Auth | Request | Response | Main errors |
 |---|---|---|---|---|---|
 | GET | `/auth/google/login` | – | – | Redirect to Google | |
-| GET | `/auth/google/callback` | – | OAuth query | Sets the `session` cookie, then redirects | |
+| GET | `/auth/google/callback` | – | OAuth query | Sets the `session` cookie, then redirects | 403 Google `email_verified` is not `true` (`EmailNotVerifiedError`) |
 | POST | `/auth/google/logout` | cookie | – | 204 | |
 | GET | `/auth/me` | ✔ | – | `UserResponse` | 401 |
 | GET | `/models` | – | – | `AvailableModelsResponse` (embedding, chat) | |
@@ -25,7 +25,7 @@
 | POST | `/collections` | ✔ | `CreateQdrantCollectionRequest` | 201 | 400 model/dimension mismatch, 409 duplicate |
 | PATCH | `/collections/{name}` | ✔ | `UpdateQdrantCollectionRequest` | 200 | 404 |
 | DELETE | `/collections/{name}` | ✔ | – | 204 | 404 |
-| POST | `/collections/{name}/documents` | ✔ | `IngestDocumentRequest` (`filename`, `content` — JSON text, not multipart) | 202 `UploadAcceptedResponse` | 404 collection missing (checked before any status row or Kafka message), 422 empty `filename`/`content` |
+| POST | `/collections/{name}/documents` | ✔ | `IngestDocumentRequest` (`filename` 1–255, `content` 1–`INGEST_CONTENT_MAX_CHARS` chars (default 250,000; fits one 1 MiB Kafka message) — JSON text, not multipart) | 202 `UploadAcceptedResponse` | 400, 404 collection missing (checked before any status row or Kafka message), 422 empty `filename`/`content` or `content` too long (char cap; or serialized event > `KAFKA_MAX_REQUEST_SIZE_BYTES` 1 MiB, e.g. control chars, `DocumentTooLargeError`, no status row created); publish failure → 500 and the `pending` status row is deleted |
 | GET | `/collections/{name}/documents` | ✔ | – | `DocumentsResponse` | 404 |
 | GET | `/collections/{name}/documents/{document_id}/status` | ✔ | – | `DocumentStatusResponse` | 404 |
 | GET | `/collections/{name}/documents/{document_id}/chunks` | ✔ | – | `DocumentChunksResponse` | 404 |

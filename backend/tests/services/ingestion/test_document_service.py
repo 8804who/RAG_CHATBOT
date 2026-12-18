@@ -3,6 +3,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from core.config import config
+from exceptions.document import DocumentTooLargeError
 from exceptions.vector_db import CollectionNotFoundError
 from schemes.dto.document import RawPoint
 from schemes.events import TOPIC_DOCUMENTS_UPLOADED, DocumentUploadedEvent
@@ -108,20 +110,71 @@ class TestAcceptUpload:
         self, service, kafka_producer, status_repository
     ):
         """
-        업로드 접수(실패) - Kafka 발행 실패
+        업로드 접수(실패) - Kafka 발행 실패 시 pending 상태 레코드 정리(KI-131)
 
         입력 데이터
             - kafka_producer.publish가 RuntimeError
 
         예상 출력 데이터
-            - RuntimeError 전파(상태 레코드는 이미 생성됨)
+            - RuntimeError 그대로 전파
+            - 생성했던 document_id의 상태 레코드 삭제(고아 pending 레코드 없음)
         """
         kafka_producer.publish.side_effect = RuntimeError("kafka down")
+        db = AsyncMock()
 
         with pytest.raises(RuntimeError):
-            _accept_upload(service)
+            asyncio.run(service.accept_upload(db, "docs", "a.txt", "hello"))
+
+        document_id = status_repository.create.await_args.kwargs["document_id"]
+        status_repository.delete.assert_awaited_once_with(db, document_id)
+
+    def test_accept_upload_failed_with_serialized_event_over_max_request_size(
+        self, service, kafka_producer, status_repository
+    ):
+        """
+        업로드 접수(실패) - 제어 문자 JSON 이스케이프로 이벤트가 Kafka 상한 초과(KI-130)
+
+        입력 데이터
+            - content = "\\x00" * INGEST_CONTENT_MAX_CHARS (글자 수 상한은 통과,
+              직렬화 시 글자당 6바이트 → 약 1.5 MB)
+
+        예상 출력 데이터
+            - raise DocumentTooLargeError(422), 상태 레코드 생성·발행 모두 없음
+        """
+        with pytest.raises(DocumentTooLargeError) as exc_info:
+            asyncio.run(
+                service.accept_upload(
+                    AsyncMock(),
+                    "docs",
+                    "a.txt",
+                    "\x00" * config.INGEST_CONTENT_MAX_CHARS,
+                )
+            )
+
+        assert exc_info.value.status_code == 422
+        status_repository.create.assert_not_awaited()
+        kafka_producer.publish.assert_not_awaited()
+
+    def test_accept_upload_success_with_ascii_content_at_max_chars(
+        self, service, kafka_producer, status_repository
+    ):
+        """
+        업로드 접수(성공) - ASCII 본문이 글자 수 상한(경계값)과 같은 경우
+
+        입력 데이터
+            - content = "a" * INGEST_CONTENT_MAX_CHARS (직렬화 약 250 KB)
+
+        예상 출력 데이터
+            - 상태 레코드 생성 및 Kafka 발행 각 1회
+        """
+        asyncio.run(
+            service.accept_upload(
+                AsyncMock(), "docs", "a.txt", "a" * config.INGEST_CONTENT_MAX_CHARS
+            )
+        )
 
         status_repository.create.assert_awaited_once()
+        kafka_producer.publish.assert_awaited_once()
 
     def test_accept_upload_failed_with_collection_not_found(
         self, service, collection_meta_repository, kafka_producer, status_repository

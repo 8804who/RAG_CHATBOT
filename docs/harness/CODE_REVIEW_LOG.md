@@ -20,49 +20,6 @@
 
 ## Review records
 
-### CR-004 · 2026-11-14 · frontend-code-reviewer · T-014 (reviews T-012)
-- Reviewed: `frontend/Dockerfile`, `frontend/nginx.conf`, `frontend/.dockerignore` (+ references: `frontend/vite.config.ts`, `src/lib/config.ts`, `src/lib/api/client.ts`, `backend/app/api/v1/endpoints/documents.py`, `schemes/requests.py`, `main.py`)
-- Verdict: PASS_WITH_NOTES
-- Verification: careful reading and static reasoning only. With the Docker daemon down, `docker build`, `nginx -t`, image tag existence checks, and a real start were not run. The developer's `npm run build` pass was not re-run (no src change).
-
-| # | Severity | Location | Problem | Requested fix | Confidence | Handling |
-|---|---|---|---|---|---|---|
-| 1 | Major | `nginx.conf:8` | `proxy_pass http://api:8000;` (literal host) resolves DNS once at nginx startup. (a) If `api` isn't on the network yet, nginx fails to start with `host not found in upstream`; (b) if only the `api` container restarts/recreates and its IP changes, nginx keeps the old IP and returns 502 until nginx restarts. `depends_on` only partly mitigates (a) (start order). | Use Docker's embedded DNS: `resolver 127.0.0.11 valid=10s;` + `set $api http://api:8000; proxy_pass $api;` (with a variable no URI part is appended, so `/api/...` passes through). Or accept (a) with compose `restart: unless-stopped`. | confirmed (nginx behavior, not run) | KI-018 |
-| 2 | Minor | `nginx.conf:17` | `client_max_body_size 50m` has no basis. Backend upload is not multipart but a JSON body `IngestDocumentRequest{filename<=255, content: str}`; `content` has no `max_length` and uvicorn/FastAPI have no body-size limit either (`UploadFile`, 413 handling: 0 grep hits). So the nginx value is the only cap. No consistency conflict (the backend is more lenient), but 50m of JSON text affects the number of chunks to embed, memory, and Kafka message size. Over the limit nginx returns an HTML 413, and the frontend `apiFetch` may fail to parse it as a JSON error. | Value can stay (local). Set a backend `content` `max_length`/size policy and match nginx to it (`backend-developer`). Optionally an `error_page 413` JSON response. | confirmed (from backend code) | KI-019 |
-| 3 | Minor | `nginx.conf` overall | No `gzip`. The image's default `nginx.conf` has `#gzip on;` commented out, so JS/CSS are served uncompressed. | `gzip on; gzip_types text/css application/javascript application/json image/svg+xml;` (server block) | plausible (from memory of the image default, not run) | open |
-| 4 | Minor | `nginx.conf:9-12` | No `X-Forwarded-Host`. No impact today: Host is kept as `$http_host` (:5173) and the OAuth callback goes straight to 8000. If the backend starts building absolute URLs from `request.url`, it sees `localhost:5173` rather than `api:8000` because Host is preserved, so still fine. `proxy_read_timeout 300s` is enough for a non-streaming 30–60s chat (generous but harmless). | No action. Add proxy headers when needed. | confirmed | open |
-| 5 | Minor | `Dockerfile:10-13` | No `HEALTHCHECK`; `Dockerfile`/`nginx.conf`/`.dockerignore` aren't in the build-context exclude list (only causes cache invalidation, not secrets). | `HEALTHCHECK CMD wget -qO- http://127.0.0.1:8080/ || exit 1` (optional). | confirmed | open |
-
-Checked and fine (with reasons):
-- Non-root correctness: `nginx-unprivileged` runs as uid 101 with pid and `client_body/proxy/fastcgi` temp paths under `/tmp`, so they're writable, and 8080 is unprivileged. The `COPY`'d `default.conf` and `dist` are root-owned 644/755, readable by uid 101 with no writes needed. Temp files for 50m uploads also go to `/tmp`. The image default already includes `conf.d/*.conf`, so overwriting `default.conf` works.
-- `/metrics` not exposed: nginx handles only `/api/`, `/assets/`, `/index.html`, `/`; `/metrics` falls back to the SPA `index.html` (200) and isn't proxied to the backend. Note: if T-015 put `/metrics` under `/api` (`/api/metrics`) it would be exposed, so keep it at root `/metrics`.
-- Caching: `/assets/` is immutable for 1 year (safe for Vite's hashed files; missing ones `=404`). The SPA fallback's internal redirect `try_files ... /index.html` also matches `location = /index.html`, so `no-cache` applies to every deep-link response. No server-level `add_header`, so no header-inheritance conflicts between locations.
-- Proxy headers: `Host $http_host` keeps `:5173`; `X-Forwarded-For/Proto` are correct. Session cookies aren't port-scoped, so a cookie set on 8000 is also sent from the 5173 origin (same as the vite proxy). `http_version 1.1` is set and the `Connection` header defaults to `close`, so it works without keepalive (functionally harmless).
-- `.dockerignore`: excluding `.env*`, `*.local`, `node_modules`, `dist`, `.git` keeps secrets and host dependencies out of the build context and image (the final image copies only `dist`, multi-stage). There's no `.env` in `frontend/`. Caveat: `VITE_*` values are baked into the bundle, so an allowed `.env` would expose them; since it's excluded, `API_BASE=''` (same origin), as intended.
-- Latent: `USE_MOCKS` in `src/lib/config.ts` is `true` when `VITE_USE_MOCKS` is unset, but nothing in `src` references it (grep), so no effect. If a mock branch returns, the Dockerfile needs `ARG VITE_USE_MOCKS=false`.
-
-Not reviewed: real build, start, and proxy round-trip (daemon down); existence of the `node:24.8.0-alpine` / `nginx-unprivileged:1.28.0-alpine` tags; the compose service (not written yet, out of scope). Suggested smoke after the daemon is back: `docker build frontend`, `docker run --rm --entrypoint nginx <img> -t` (reproduces #1 without api), `docker exec <c> id` (uid 101), and check `curl -i localhost:5173/metrics` returns `text/html`.
-- Re-review: not needed (#1 recommended for `frontend-developer` when the compose service is written)
-
-### CR-008 · 2026-11-14 · frontend-code-reviewer · T-023 (reviews T-021, KI-018 fix)
-- Reviewed: `frontend/nginx.conf:8-12` (`resolver 127.0.0.11 valid=10s ipv6=off;` + `set $api_upstream http://api:8000;` + `proxy_pass $api_upstream$request_uri;`)
-- Verdict: PASS_WITH_NOTES
-- Verification: static review only. `nginx -t` / runtime not run (Docker daemon down); the developer's `npm run build` pass is cited as is.
-
-Checked and fine:
-- URI passing: a `proxy_pass` with a variable does no location-prefix substitution, so `$request_uri` (the original raw path+query, before decoding/normalization) passes through. The old `proxy_pass http://api:8000;` (no URI part) also passed the original URI, so keeping the `/api/...` prefix and preserving encoding behave the same (the backend is still mounted under `/api`).
-- `Host $http_host`: no impact. The default `proxy_redirect` doesn't apply with a variable `proxy_pass`, but Host is the client's value, so backend redirects don't expose `api:8000` — there was nothing to rewrite before either.
-- keepalive: `proxy_http_version 1.1` without `Connection ""` or an upstream block, so upstream connections closed per request before too. Nothing changed with the variable (small impact given 30–60s chats).
-- resolver: 127.0.0.11 works only on user-defined compose networks, but the container always runs in compose, so acceptable. `ipv6=off` avoids needless AAAA lookups. `valid=10s` is a reasonable balance between following a recreated IP and DNS load (the default is the response TTL, which Docker keeps very short).
-- Effect: nginx starts without `api` (resolution at request time) and follows a recreated `api`'s new IP within about 10s. KI-018 resolved.
-
-| # | Severity | Location | Problem | Requested fix | Confidence | Handling |
-|---|---|---|---|---|---|---|
-| 1 | Minor | `frontend/nginx.conf:9` | With `api` missing or DNS failing, requests get 502 at request time (instead of a startup failure). Intended, but the problem doesn't surface until the first request | No action; compose `depends_on`/healthcheck can complement | plausible | open (accepted) |
-
-Not reviewed: `nginx -t` syntax check, proxy recovery after a real `api` recreate, a round-trip with a query string. Suggested smoke after the daemon is back: `docker run --rm --entrypoint nginx <img> -t` (passes without api), `curl -i 'localhost:5173/api/<path>?q=a%20b'` to confirm the query is preserved, `docker compose up -d --force-recreate api` then 200 again within 10s.
-- Re-review: not needed
-
 ### CR-009 · 2026-11-14 · backend-code-reviewer · T-022 (reviews T-020, non-root containers + compose split)
 - Reviewed: `backend/app/WorkerImage.Dockerfile`, `service-docker-compose.yaml`, `system-docker-compose.yaml`, `frontend/Dockerfile`, `nginx.conf`, `.dockerignore`, `backend/app/.dockerignore`
 - Verdict: PASS_WITH_NOTES
@@ -335,3 +292,156 @@ Findings
 Tests: the concurrency test (8 `asyncio.gather` calls, 50 ms slow load, `call_count == 1`) really goes through threads. The retry test and the not-loaded-at-init test are good. The orchestrator test uses the real graph and ToolNode, and asserts `retrieve` not awaited and the ToolMessage text, so it is meaningful. Gaps: the deleted-mid-chat path is tested only at tool level, with no ToolNode. I did not open the bm25 tests. No test of the lazy-load wait through `retrieve`.
 
 Recommendation on #4 (preload): do it as a follow-up before production traffic. It is not required to merge. Sketch: `EmbeddingClient.warmup()` (client: `await anyio.to_thread.run_sync(self._get_model)`), `EmbeddingService.warmup(model_names)` (service: resolve through the registry, log with a Korean message, swallow and log failures so a bad download never breaks startup), `CollectionMetadataRepository.list_embedding_models(db)` (distinct `embedding_model`), and in `main.py` lifespan `asyncio.create_task` of a small service function, kept in the `AsyncExitStack` and cancelled on close. It must not block `/health`.
+
+## CR-025 · 2026-12-18 · backend-code-reviewer · T-069 backend security audit (read-only)
+
+- Reviewed: `backend/app` auth/OAuth, endpoints, document/collection services, agent tools, CORS/middleware, exception handler, Dockerfile/.dockerignore, git history for secrets, `pip-audit`.
+- Verdict: CHANGES_REQUESTED (F1, F2).
+- Verification: live `curl localhost:8000` (read-only GETs + one CORS preflight); `uvx pip-audit` on `uv export --frozen` (160 vulns, 18 packages); `git log --all --name-only` / `-p -G` secret patterns (nothing found).
+
+| # | Sev | Where | Finding | Fix | Conf. |
+|---|-----|-------|---------|-----|-------|
+| F1 | High | `endpoints/collections.py` (all), `endpoints/documents.py:30-190`, `services/ingestion/document_service.py`, `services/agent/tools.py:60-95` | No tenant model. Collections/documents carry no owner; every route only requires "any logged-in user", and login is open to any Google account. Any new account can list/read all chunks (`GET .../chunks`), delete any document or collection, PATCH settings, upload into any collection, and chat/search every collection (routed tool lists all collections). `requester_id` is logged only. Doc status (`documents.py:91`) has no owner check either. Unguessable ids are the only barrier. | Decide the model: (a) allowlist emails/domain at login (`upsert_user`) if the KB is shared, or (b) add `owner_id` to `collection_metadata` and `document_progress_status`, check it in every route, filter the routed tool catalog and Qdrant calls by it. Restrict collection create/delete/patch to an admin flag. | confirmed (code); not exploited live (no data change) |
+| F2 | High | `schemes/requests.py:86`, `document_service.py:accept_upload` | `content` has no `max_length` and no body-size cap (uvicorn has none). One request can send hundreds of MB; the text goes into Postgres/Kafka event, then chunk, embed (OpenAI spend) and Qdrant. Kafka message limit makes publish fail after the status row exists. Authenticated DoS plus cost abuse. No rate limit anywhere (no slowapi/limits) so `POST /chats/*/messages` (LLM spend) is also unthrottled. | `Field(max_length=...)` (e.g. 1-2 MB), reject by `Content-Length` in a middleware/proxy, per-user rate limit and daily token quota on message and upload. | confirmed (code) |
+| F3 | Medium | `main.py:65,93` | `/docs`, `/redoc`, `/openapi.json`, `/metrics` return 200 without auth (curl-confirmed). `/metrics` leaks route templates, traffic and in-progress counts; docs expose the full API surface. Port 8000 is host-published. | `FastAPI(docs_url=None, redoc_url=None, openapi_url=None)` outside dev; guard `/metrics` by network/Authorization (bind scrape to internal network). | confirmed |
+| F4 | Medium | `requirements via uv.lock` | pip-audit: 160 advisories in 18 packages. Relevant: authlib 1.7.2 (9 ids, fixed 1.9.0/1.9.1; it does the OAuth/ID-token check), joserfc 1.7.1 (CVE-2026-119283/4), starlette 1.3.0 (PYSEC-2026-249, fix 1.3.1), cryptography 48.0.1 (fix 49/50), aiohttp 3.14.3 (17, fix 3.14.4), urllib3 2.7.0, pillow 12.2.0 (67, transitive via fastembed, no image input path found), filelock 36. Applicability per CVE not triaged. | `uv lock --upgrade-package authlib starlette joserfc cryptography aiohttp urllib3`, rerun tests; add pip-audit to CI. | confirmed (versions); exploitability not checked |
+| F5 | Medium | `services/auth/google_oauth2_service.py:48-55` | `email_verified` is never checked and email is used as identity data and shown in logs. Users are keyed by `sub` so no takeover now, but any later email-based allowlist/ownership would trust an unverified claim. | Reject if `userinfo.get("email_verified") is not True`. | plausible (latent) |
+| F6 | Medium | `main.py:78-81`, `core/config.py:SESSION_COOKIE_SECURE` | `oauth_state` Starlette cookie uses defaults: max_age 14 days, not `https_only`, SameSite lax. It only needs minutes. `SESSION_COOKIE_SECURE` defaults False, so the session cookie goes out over HTTP unless set (compose does not set it; remote access over HTTP per recent commit). `SESSION_SECRET` has no length check. | `max_age=600, https_only=<secure flag>`; fail startup if secure=False and non-localhost `FRONTEND_URL`; min length on secret. | confirmed (code) |
+| F7 | Low | `services/auth/google_oauth2_service.py:25`, `core/oauth.py` | No PKCE (`code_challenge_method` unset). State and nonce are handled by Authlib (verified in code path: state in signed cookie, nonce in ID token). Confidential client, so PKCE is hardening only. Redirect URI comes from config, and post-login redirect is the fixed `FRONTEND_URL` (no open redirect). | `client_kwargs={"code_challenge_method": "S256"}`. | confirmed |
+| F8 | Low | `models/session.py`, `repositories/auth_repository.py` | Session token stored in plaintext as the PK (DB read = account takeover); 14-day fixed TTL, no sliding or absolute re-auth; expired rows never purged; no "logout everywhere". Fixation is not possible (new random 256-bit token per login, cookie set only after callback). Logout deletes the row server-side (good) but `delete_cookie` omits path/samesite args (works by default). | Store `sha256(token)`; periodic `DELETE ... WHERE expires_at < now()`; shorter TTL. | confirmed |
+| F9 | Low | `exceptions/*`, `qdrant_repository.py:362`, `model_registry.py:47` | `AppException.message` echoes user-supplied names only (collection/model/document id), no stack, SQL or paths. Unhandled errors give a generic 500 (good). Tool outputs `계산 실패: {exc}` / `arXiv 검색 실패: {exc}` (`tools.py:122,213`) go back to the LLM and can reach the user in the answer (internal URL/exception text). | Return a fixed string from tools; log the exception. | plausible |
+| F10 | Low | `services/agent/tools.py:55-95,185-215`, `core/constants.py:65` | Prompt injection: ingested chunks and web/arXiv text flow into the model; only a system-prompt sentence defends. Blast radius is limited: tools are read-only, the usage tool is bound to `requester_id`, calculator is `simple_eval`. With F1 the injected text could steer the routed tool to any collection, but all collections are already readable. arXiv call uses plain `http://`. Chunks cap at 300 chars snippet. | Use https for arXiv; keep tools read-only; after F1 enforce the owner filter in the tool, not the prompt. | plausible |
+| F11 | Info | `main.py:68-74` | CORS: single origin from `FRONTEND_URL`, credentials true; evil Origin preflight got 400 (curl-confirmed), no `ACAO` on simple request. `allow_methods/headers=["*"]` is loose but safe with a fixed origin. CSRF: session cookie is SameSite=Lax + HttpOnly; all state-changing routes take JSON (preflight needed) or are POST (no cookie on cross-site). No CSRF token needed today. If `FRONTEND_URL` is ever set to `*`-like or a sibling subdomain is untrusted, revisit. | None. | confirmed |
+
+Verified OK:
+- Chat IDOR: `_get_owned_chat` (`agent_orchestrator.py:289-320`) guards get/send/delete, list filters by `owner_id`, 403 body no longer leaks ids (KI-058 closed). Usage endpoint and tool are scoped to `current_user.id`.
+- Upload: JSON text only. No file bytes, path, extension or archive/PDF parsing, so traversal, zip bomb and parser CVEs do not apply (re-check if file upload is added). Chunker is O(n).
+- Secrets: no `.env`/`docker.env`/key file ever tracked (`git log --all --name-only`), no key-pattern hits in history (`sk-`, `tvly-`, `GOCSPX`, `AKIA`). `.dockerignore` excludes `.env`, `*.env`; env is injected via compose `env_file` at run time, not baked in.
+- Containers: `WorkerImage.Dockerfile` runs `USER 10001`, app files root-owned; only `/cache/fastembed` writable. No HEALTHCHECK, unpinned-by-digest base (`python3.13-bookworm-slim` tag) - minor.
+- SQL: ORM with bound params; no string-built SQL found in `repositories/`.
+
+Not checked: Qdrant/Redis/Kafka auth and exposure (architect), frontend/nginx, Alembic data, exploit of F1/F2 against live data (read-only rule), per-CVE reachability, Langfuse payload content (traces may hold user prompts/PII), `.env` values themselves (not read).
+Test gaps: no tests for cross-user access to collections/documents (F1), upload size limit, or session-expiry/logout invalidation; OAuth callback is untested with a bad/missing state.
+
+## CR-026 · 2026-12-18 · frontend-code-reviewer · T-070 frontend security audit (read-only)
+
+Verdict: PASS_WITH_NOTES. No Critical/High finding that is exploitable in this SPA. Static read + `npm audit`; no running app, no header probe of a built container.
+
+| # | Sev | Where | Finding | Fix | Conf. |
+|---|-----|-------|---------|-----|-------|
+| F1 | Medium | `nginx.conf` (whole file) | No security headers at all: no CSP, X-Content-Type-Options, frame-ancestors/X-Frame-Options (clickjacking of the chat UI), Referrer-Policy, Permissions-Policy. CSP is the second layer behind Markdown escaping. Gotcha: no server-level `add_header` exists today, but `/assets/` and `= /index.html` already use `add_header`, so adding headers only at `server` level would be dropped there. | Put headers in one `conf.d/security-headers.inc` and `include` it in server AND each location that calls `add_header`. CSP: `default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'self'; form-action 'self' ` (+ Google OAuth is a top-level navigation, not needed in `connect-src`). Add `nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy: camera=(),microphone=(),geolocation=()`. HSTS only once TLS terminates in front (compose has none). | confirmed |
+| F2 | Medium | `package.json:17` (`react-router-dom ^7.17.0`, installed react-router 7.17.0) | `npm audit --omit=dev`: react-router flagged high (backslash/tab open redirect in `<Link>`/`useNavigate`/`redirect()`, RSC/SSR hydration XSS and prototype pollution, meta-refresh XSS, ReDoS). Most are SSR/RSC/framework-mode only, which this SPA (BrowserRouter-style, Vite) does not use. Open redirect not reachable: every `navigate`/`<Navigate>` target is a static path or `/chat/${encodeURIComponent(id)}` (`useChat.ts:181,228`, `ProtectedRoute.tsx:16`, `App.tsx:24`). | `npm audit fix` / bump to the patched react-router (>7.18.4). | confirmed (advisories), not exploitable here |
+| F3 | Low | `nginx.conf:2` | `server_tokens` not set: `Server: nginx/<version>` and version on error pages. | `server_tokens off;` | confirmed |
+| F4 | Low | `nginx.conf:15-16` | `X-Forwarded-For $proxy_add_x_forwarded_for` appends to a client-supplied XFF, and `Host $http_host` forwards the client Host. If the backend logs/rate-limits on XFF or builds absolute URLs from Host (OAuth redirect_uri), a client can spoof. Nothing on the frontend side depends on it. | `proxy_set_header X-Forwarded-For $remote_addr;` unless a trusted LB sits in front; make the backend use a fixed public base URL for OAuth callbacks. | plausible |
+| F5 | Low | `npm audit` (full) | 21 vulns (2 critical, 7 high, 12 moderate). All but react-router are dev/build-time: vite 8.0.16 (critical dev-server RCE / fs.allow, applies only to `npm run dev` exposed on a network, not to the nginx image), cross-spawn, postcss, nanoid, browserslist, brace-expansion, source-map-js, zod (high, devDep chain). Nothing from these ships in `dist`. | `npm audit fix` in a dependency bump task; keep `vite` dev server on localhost. | confirmed |
+| F6 | Low | `backend/app/core/config.py:40` (out of scope, noted) | `SESSION_COOKIE_SECURE` defaults False. Cookie is HttpOnly + SameSite=Lax (good). Only matters once served over HTTPS. | Set True in the HTTPS deployment. | confirmed |
+
+Verified OK (checked, no finding):
+- XSS: `grep` finds no `dangerouslySetInnerHTML`, `innerHTML`, `rehype-raw`, `eval` in `src/`. `Markdown.tsx` keeps react-markdown default `urlTransform`; `a` goes through `safeHttpUrl` (http/https only, `javascript:`/`data:`/relative fall back to plain text), `target=_blank rel="noopener noreferrer"`. `img` now renders alt text only (the CR-018 tracking-pixel note is closed). Citation title, snippet, collectionName and filenames are React text children; web citation URL uses `safeHttpUrl` (`MessageBubble.tsx:32`).
+- Auth: no `localStorage`/`sessionStorage`/`document.cookie` use; session is the backend HttpOnly `session` cookie, requests use `credentials: 'include'` via `lib/api/client.ts`. Login is a fixed-URL redirect (`auth.ts:12`), there is no `next`/`returnTo` param anywhere, so no open redirect. Logout is `POST`, and `AuthContext.tsx:43` clears the query cache.
+- Build: `dist/assets` has 0 `.map` files (Vite default `build.sourcemap` false, not overridden). The only env var is `VITE_API_BASE` (a URL, `lib/config.ts:3`); no secrets. `.env*` is gitignored/dockerignored.
+- nginx: `/api/` is the only proxied path, 50m cap is scoped to it (backend `content` max length is KI-101). Dotfiles: `dist` contains only `public/` + build output, so nothing like `.git` is served.
+- Dockerfile: runtime is `nginxinc/nginx-unprivileged` (uid 101, port 8080, non-root); `.dockerignore` excludes `node_modules`, `dist`, `.env*`, `*.local`, `.git`. Tag line ignored (T-068). Build stage runs as root, which is normal for a discarded stage.
+
+Not checked: running container headers (`curl -I`), TLS/HSTS (no TLS in the stack), backend OAuth state/redirect validation (CR-025 scope), compose port exposure, a CSP report against the real bundle (needs a browser pass: verify inline styles and fonts load before enforcing).
+
+## CR-027 · 2026-12-18 · frontend-code-reviewer · T-075 review of T-068 (nginx base image bump)
+
+Verdict: PASS_WITH_NOTES. Scope: `frontend/Dockerfile:10` only (`nginx-unprivileged` 1.28.0-alpine -> 1.30.6-alpine). Dev/PM evidence accepted (build, `nginx -t`, uid 101, :8080, SPA 200, KI-018 502 behavior, /api 401 through the stack). I did not re-run the container checks. I ran `docker run --rm nginx:1.30.9-alpine nginx -v` = nginx/1.30.9 (image exists) and `node:24-alpine node -v` = v24.24.0.
+
+Findings
+- Minor, `Dockerfile:10`: 1.30.6 is not the newest upstream stable (1.30.9). The later fixes include the resolver use-after-free. Exposure is low: `resolver 127.0.0.11` is Docker's embedded DNS, so an attacker would need to control DNS answers inside the compose network. Not blocking. Confidence: confirmed (version), plausible (reachability).
+- Minor, `Dockerfile:2`: build stage `node:24.8.0-alpine` is behind the 24.x line (current v24.24.0). It is a discarded stage, so nothing ships in the image, but it is the toolchain that builds `dist` (supply-chain and Node CVE fixes). Suggest bumping to the latest 24.x patch (24.24.0 at review time) in a follow-up, then rerun `npm run build`. Not blocking.
+
+Recommendation on the open question: (a) keep 1.30.6-unprivileged, bump to the 1.30.9 unprivileged tag when it is published.
+- (b) is not a one-line change. The official image runs as root with `pid /run/nginx.pid`, temp paths under `/var/cache/nginx`, and listens on 80. Going non-root means a custom top-level `nginx.conf` (pid and `*_temp_path` under `/tmp`, listen 8080), `USER 101` plus chown of cache/log paths. That replaces the maintained non-root setup with our own, and it touches the nginx.conf that T-073 is editing. It is small in size, but it carries a real regression risk (permission failures at startup) for a low-exposure advisory.
+- (a) costs nothing now and removes the 1.28 -> 1.30 gap. Re-check the tag list and bump again as a one-line change (the tag only needs to exist, then `docker build` + `nginx -v` + `id -u`).
+- Only choose (b) if the resolver advisory is judged exploitable here, and then only after T-073 lands.
+
+Not checked: runtime behavior of 1.30.6 beyond the supplied evidence, per-advisory reachability, image digest pinning (tag-only pin, same as before).
+No new KI rows (both notes are non-blocking and recorded here).
+
+## CR-028 · 2026-12-18 · frontend-code-reviewer · T-077 review of T-073 (CR-026 frontend security fixes)
+
+Verdict: PASS_WITH_NOTES. Scope: `frontend/security-headers.conf`, `nginx.conf`, `package.json`, `package-lock.json`, `Dockerfile:12` (COPY only).
+
+Verified (static trace; logged-in pages not run in a browser)
+- CSP vs code: no `style={}` prop, `<style>`, `dangerouslySetInnerHTML` anywhere in `src/`. React's `style` prop is CSSOM-based and is not blocked by `style-src` anyway; Tailwind v4 is one external `/assets/*.css`. Built `dist/index.html` has only an external module script and an external stylesheet (no inline script/style). No web fonts, no `@import` of remote CSS. The only `fetch` is `lib/api/client.ts:39` to `API_BASE` (same-origin `/api`), so `connect-src 'self'` holds (assumes `VITE_API_BASE` is unset or relative in the image).
+- Markdown: `Markdown.tsx:25` renders `img` as alt text only, so no external image is requested; CSP `img-src` is not exercised by chat content. Links are `safeHttpUrl`-gated `<a>` (navigation, not covered by CSP).
+- Avatar: `Layout.tsx:105` loads `user.picture` (Google `lh3.googleusercontent.com`), matched by `https://*.googleusercontent.com`. Any non-Google picture host would be blocked and show a broken image (no `onError` fallback).
+- Headers: each static location includes the snippet (add_header inheritance handled); `always` covers 404. `/api/` has none (acceptable; JSON).
+- Lockfile: diffing non-dev packages old vs new gives only react-router and react-router-dom 7.17.0 -> 7.18.8 and set-cookie-parser 2.7.2 -> 2.7.3 (react-router's dep). The vite/rolldown/keyv/flat-cache/minimatch bumps are all `dev: true`. No unexpected prod changes.
+
+Findings
+- Minor (KI-115), `nginx.conf:16`: `X-Forwarded-For $remote_addr` is correct while nginx is the edge. Behind Caddy/`tailscale serve` (D-019) `$remote_addr` becomes the proxy IP, so the backend loses the real client IP. Backend currently never reads XFF/`request.client` (grep empty), so no impact today. Fix when D-019 lands: `set_real_ip_from <proxy>; real_ip_header X-Forwarded-For;` (ngx_http_realip) and keep `$remote_addr`, or revert to `$proxy_add_x_forwarded_for` only for the trusted-proxy case.
+- Minor (KI-116), `security-headers.conf:6`, `nginx.conf:/api/`: `/api/` responses carry no `X-Content-Type-Options`. Backend JSON/upload endpoints set it only if the backend does. Plausible, low risk; add the header in the `/api/` location (separate add_header, nosniff only) or confirm backend sets it.
+- Note: `Host $http_host` is still forwarded as sent (CR-026 F4 second half); no Host-based logic in the backend seen. No new KI.
+- Note: no HSTS (no TLS in stack); add when HTTPS terminates in front.
+
+Not checked: browser run of chat/documents/avatar under the CSP (no logged-in session), `VITE_API_BASE` value in the image build, build/lint rerun (PM re-ran). KI-110..113 can be RESOLVED by PM.
+
+## CR-029 · 2026-12-18 · backend-code-reviewer · T-078 review of T-074 (CR-025 / KI-101..105 backend fixes)
+
+Verdict: PASS_WITH_NOTES. Scope: `core/config.py`, `core/constants.py`, `main.py`, `schemes/requests.py`, `google_oauth2_service.py`, `exceptions/auth.py`, `uv.lock`, new tests.
+
+Verified
+- KI-101: `DocumentUploadedEvent.to_bytes()` is `model_dump_json().encode()` (`schemes/events/ingestion.py:11`): pydantic emits raw UTF-8 (no `\uXXXX` for Korean), so 250k chars x 4 B (emoji) = 1.0 MB fits the 1 MiB default of `AIOKafkaProducer` (`kafka_client.py:14`, no `max_request_size` set). Reasoning holds for printable text.
+- KI-104: strict `is not True`; the 403 is raised before `upsert_user`, so no user row is created. Layering/logging OK.
+- KI-105/102: `max_age=600`, `openapi_url=None` also drops /docs and /redoc (subprocess test covers it).
+- KI-103: installed venv = fastapi 0.136.3 (`Requires-Dist: starlette>=0.46.0`) + starlette 1.10.0 + Authlib 1.9.12; `import` of the stack works. Authlib 1.8 breaking change: `httpx_client` now needs `httpx2`; the starlette client imports it (`starlette_client/apps.py:9`) and `httpx2 2.13.0` is in the lock/venv, so OK. The other 1.8 breaking change (id_token alg) is server-side only, unused. Callback path not exercised against real Google.
+
+Findings
+- Minor (KI-130), `core/config.py:30-34` / `document_service.py:67-81`: the "1,000,000 B" bound ignores JSON escaping. 250,000 control chars (e.g. `\x00`) serialize to 6 B each = 1,500,009 B (measured) > 1 MiB, passes the 422 check, `send_and_wait` raises `MessageSizeTooLargeError` -> 500. The status row is already created before publish (`document_service.py:67`), so a `pending` row is orphaned forever. Fix: size-check `len(event.to_bytes())` before `create()` (raise a 413/422 `AppException`), or create the status row after a successful publish, or set `max_request_size` with the broker.
+- Minor (KI-131), `document_service.py:67-81`: pre-existing, publish failure of any kind leaves an orphan `pending` status row (no compensation). Same fix as KI-130.
+- Minor (KI-132), `google_oauth2_service.py:55`: the 403 is returned as JSON on the browser callback navigation (user sees raw JSON, not an SPA page). Fix: redirect to `FRONTEND_URL/login?error=email_not_verified`. UX only.
+- Note: `.env`-less import of `main` fails (SESSION_SECRET required) as before; `schemes/requests.py` now imports `core.config` at import time (fine, config is a singleton).
+
+Not checked: real Google login with authlib 1.9, pip-audit rerun, pytest/ruff (PM re-ran: 163 passed). Tests: no test asserts the 422 boundary at exactly 250,000/250,001 chars from the endpoint level (not verified whether `test_documents.py` does it); no test for the oversize-bytes path (KI-130).
+
+## CR-030 · 2026-12-18 · frontend-code-reviewer · T-082 review of T-079 (KI-116 nosniff, Node bump, ARCHITECTURE line)
+
+Verdict: PASS. Scope: `frontend/Dockerfile`, `frontend/nginx.conf`, `frontend/security-headers.conf`, `docs/ARCHITECTURE.md:67`.
+
+Verified
+- `nginx.conf` `/api/`: the only `add_header` in the location, none at server level, so there is no inheritance loss and no duplicate. `proxy_pass` forwards the backend headers unchanged; the backend sends no nosniff (dev curl: exactly one header). `always` covers the 401/502 error responses.
+- KI-116 is fully fixed: `/api/` now sends `X-Content-Type-Options: nosniff`. It deliberately omits CSP (JSON only), as the comment says.
+- Dockerfile: node 24.24.0 build stage only (not in the runtime image). The same diff also moves nginx-unprivileged 1.28.0 -> 1.30.6 and adds the snippet COPY; the snippet COPY is T-073, not re-reviewed. Dev's docker build + `nginx -t` cover the nginx bump.
+- Doc line vs config: "every static location includes the snippet" (/assets/, = /index.html, /) true; the snippet holds CSP, nosniff, Referrer-Policy, Permissions-Policy, so the list is true; "/api/ adds only nosniff" true; `server_tokens off` true; `X-Forwarded-For $remote_addr` plus the KI-115 note true.
+
+Findings: none.
+Notes: the doc does not name the nginx 1.30.6 bump (not needed). I did not rerun docker build, lint or build (dev's evidence taken as given).
+
+## CR-031 · 2026-12-18 · backend-code-reviewer · T-081 review of T-080 (KI-130/KI-131 fix; addendum to CR-029)
+
+Verdict: PASS_WITH_NOTES. KI-130 and KI-131 are fixed for the stated scenarios. Scope: `document_service.py:62-104`, `kafka_client.py:13-34`, `clients/__init__.py`, `constants.py` tail, `exceptions/document.py`, `tests/services/test_document_service.py`, API_CONTRACTS documents row.
+
+Verified
+- Size calc: `exceeds_max_request_size` calls `DefaultRecordBatchBuilder.estimate_size_in_bytes(key_bytes, value, [])`, the same call aiokafka `_serialize` makes (`producer.py:400`, headers `None or []`) and compares with `>` against the same constant now passed as `max_request_size`. It is a pre-compression upper bound, so the compression setting does not matter (none set). Broker `message.max.bytes` default 1,048,588 is above 1,048,576, so the broker is not hit first (the config.py comment already says to raise both together).
+- Transactions: `create()` commits and refreshes before publish (row committed, visible to the worker); `delete()` commits itself on the same session. A Kafka exception does not touch the DB session, so the session is usable. Delete only runs after create succeeded. The original exception is re-raised.
+- Logging only in the service layer, with `logger.exception` and %-style args. Docstrings and comments are Korean. The 422 test asserts that neither create nor publish is awaited. The publish-error test asserts delete with the right id.
+
+Findings (all Minor)
+- KI-133, `document_service.py:90-104`: cleanup is not guarded. (a) If `delete()` raises (DB down), the new exception replaces the Kafka one (the original stays in the traceback via chaining and in the log, but the row stays orphaned). (b) `except Exception` does not catch `CancelledError`; a client disconnect or timeout during `send_and_wait` leaves the pending row. (c) An ambiguous failure (publish timeout after the broker wrote the record) deletes the row but the event is still consumed; the worker then finds no row (`runner.py:175` `get` returns None; I did not trace the handling). Rare. Fix: wrap delete in its own try/except with logger.exception; consider `except BaseException` or a `finally`-style cleanup; accept (c).
+- KI-134, `core/config.py:30-33`: the comment still says "4 bytes/char worst case = 1,000,000 B", which is wrong for control chars (6 B/char) and is the root of KI-130. Doc only; the runtime guard now covers it. Fix: mention the 422 guard.
+- KI-135, `api/v1/endpoints/documents.py` docstring lacks the new 422 `DocumentTooLargeError` (API_CONTRACTS has it). Doc only.
+- Note: `exceeds_max_request_size` is a module-level function in `clients/` and is imported by the service; layering is fine. `HTTP_422_UNPROCESSABLE_CONTENT` needs starlette >= 0.48 (the lock has 1.10.0, fine).
+
+Not checked: a real broker end-to-end send of a ~1.5 MB event, pytest/ruff rerun (PM: 166 passed, clean). Coverage gap: no test for delete failing during cleanup, and no endpoint-level test for the 422 from oversize bytes.
+
+
+## CR-032 · 2026-12-18 · backend-code-reviewer · T-084 review of T-083 (image pins/bumps, KI-136/KI-129)
+
+Verdict: PASS_WITH_NOTES. Scope: `system-docker-compose.yaml`, `monitoring-docker-compose.yaml`, `backend/app/WorkerImage.Dockerfile`, `monitoring/prometheus/prometheus.yml`, `monitoring/grafana/provisioning/datasources/*.yml`. No blocking finding.
+
+Verified
+- Postgres: mount is `postgres_data:/var/lib/postgresql` (parent dir), which is the PG18 layout (`/var/lib/postgresql/18/docker`); 18.4 -> 18.7 is a minor bump, same data dir, no pg_upgrade needed. OK.
+- postgres-exporter v0.21.1: ran a throwaway container with the same `DATA_SOURCE_USER/PASS/URI` env. It starts and listens on :9187, with the WARN "Configuring the data source via environment variable is DEPRECATED" (flag `--datasource.uri`). Still works today -> KI-138.
+- Prometheus 3.17: `prometheus.yml` uses only `global`/`static_configs`/`metrics_path`/`authorization.credentials_file`; none removed. Dev's `promtool check config` SUCCESS covers it. Grafana: provisioning is only two datasources (apiVersion 1, proxy, url), no dashboards/alerting/plugins, so 12.0 -> 12.4 has nothing that can break. The "not run" grafana provisioning check is low-risk. Grafana data volume upgrades forward only (no rollback to 12.0).
+- Backend base: trixie = Debian 13, glibc 2.41, Python 3.13.18. The lock's psycopg[binary], asyncpg, onnxruntime/fastembed are manylinux wheels (glibc >= 2.17 or 2.28), so the newer glibc is fine. The dev build + `import main`/ingest_worker + uid 10001 evidence stands. `uv 0.14.0` pinned with `--frozen`, which is fine.
+- Redis 8.8.6 / Qdrant v1.18.3 / Kafka 4.3.2: patch bumps. redis_data and qdrant_storage are unchanged.
+
+Findings
+- Minor (KI-138), `monitoring-docker-compose.yaml:80-88`: `DATA_SOURCE_URI/USER/PASS` are deprecated in v0.21 (WARN confirmed). They will probably be removed in a later release, and the exporter would then start with no DSN. Fix: `exec /bin/postgres_exporter --datasource.uri="postgres:5432/$$POSTGRES_DB?sslmode=disable"` (user/pass need `--datasource.user-file/--datasource.pass-file`, so write them to /tmp in the entrypoint as the qdrant job does). Not urgent while the tag is pinned.
+- Minor (KI-139), `monitoring-docker-compose.yaml:106`: `--kafka.version=3.9.0` while the broker is now 4.3.2. It is pre-existing (the broker was already 4.3.1 via latest). Plausible only: the exporter may mis-negotiate newer protocol features. Live scrape was not run, so check `kafka_brokers` / consumer-group metrics in Prometheus.
+
+Not checked: live scrapes of all exporters, Grafana 12.4 boot against the real volume, RedisInsight 3.12 starting on the old volume (one-way upgrade, no rollback; back up `redis_insight_data` if it matters), kafka-ui v0.7.2 (digest the same as latest per dev). No tests apply (infra only).

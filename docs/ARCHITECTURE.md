@@ -58,11 +58,13 @@ written (see `docs/KAFKA_INGESTION.md` / `RAG_ARCHITECTURE.md` §5 for the pipel
 
 ## Configuration
 
-Secrets live in git-ignored env files. The backend reads `backend/app/.env` (see `SettingsConfigDict`); compose reads `docker.env` at the repo root. No committed `.env.example`. Optional agent-related vars (all silently disable the corresponding feature when unset, never an error): `TAVILY_API_KEY` (web-search tool), `LANGFUSE_PUBLIC_KEY`/`LANGFUSE_SECRET_KEY`/`LANGFUSE_BASE_URL` (agent run tracing). `LOG_INFRA_ENDPOINTS` (default `false`): when `true`, `/health`, `/metrics` and `/` are logged in the API call log and uvicorn access log.
+Secrets live in git-ignored env files. The backend reads `backend/app/.env` (see `SettingsConfigDict`); compose reads `docker.env` at the repo root. No committed `.env.example`. Optional agent-related vars (all silently disable the corresponding feature when unset, never an error): `TAVILY_API_KEY` (web-search tool), `LANGFUSE_PUBLIC_KEY`/`LANGFUSE_SECRET_KEY`/`LANGFUSE_BASE_URL` (agent run tracing). `LOG_INFRA_ENDPOINTS` (default `false`): when `true`, `/health`, `/metrics` and `/` are logged in the API call log and uvicorn access log. `API_DOCS_ENABLED` (default `true`): set `false` on an exposed server to turn off `/docs`, `/redoc` and `/openapi.json` (404); `/metrics` is unaffected. `INGEST_CONTENT_MAX_CHARS` (default `250000`): max `content` length for document upload (422 above it); the whole text rides in one `documents.uploaded` Kafka message, so raising it also needs a larger producer `max_request_size` and broker `message.max.bytes` (1 MiB defaults). The `oauth_state` cookie (OAuth state/nonce) lives 600 s (`OAUTH_STATE_COOKIE_MAX_AGE_SECONDS`).
 
 ## Run in Docker
 
 `system-docker-compose.yaml` (project `rag_chatbot_system`) holds infra only. `service-docker-compose.yaml` (project `rag_chatbot_service`) runs `api` (:8000, runs `alembic upgrade head` first), `frontend` (nginx-unprivileged, host :5173 → :8080) and `ingest-worker` on the external `rag_chatbot_system_default` network, so start infra first: `docker compose -f system-docker-compose.yaml up -d && docker compose -f service-docker-compose.yaml up -d --build`. The backend image (`backend/app/WorkerImage.Dockerfile`) runs as UID 10001 with root-owned, read-only app files; only `/cache/fastembed` (volume `rag_chatbot_service_fastembed_cache`) is writable. Both containers read `backend/app/.env` and override the infra hosts to the compose service names. The old `rag_chatbot_fastembed_cache` volume is unused and can be removed by hand.
+
+Frontend nginx (`frontend/nginx.conf`): every static location includes `frontend/security-headers.conf` (CSP, nosniff, Referrer-Policy, Permissions-Policy); `/api/` adds only `X-Content-Type-Options: nosniff`; `server_tokens off`. nginx is the edge and sets `X-Forwarded-For $remote_addr`; behind a future reverse proxy, add `set_real_ip_from` (KI-115).
 
 ## Monitoring
 

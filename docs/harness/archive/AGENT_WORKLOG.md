@@ -414,3 +414,107 @@
 - Issues found: CR-022 N1 (minor, port bind), N2 (nit, Compose >= 2.24)
 - Follow-up: N1/N2 → T-062
 - Cost: 59732 tokens / 6 tool uses / 36215 ms
+
+### 2026-11-14 · frontend-developer · T-012
+- Work: non-root frontend container (node 24 build → nginx-unprivileged uid 101 :8080, /api/ → api:8000 proxy, SPA fallback, cache headers, client_max_body_size 50m as an estimate)
+- Files: `frontend/Dockerfile`, `frontend/nginx.conf`, `frontend/.dockerignore`
+- Deliverables: the files above
+- Verification: `npm run build` passed (as reported). `docker build` not run (Docker daemon down)
+- Issues found: nginx resolves `api` at startup → compose depends_on needed; `export default` rule violations in `UploadZone.tsx` and `DocumentUpload.tsx` (pre-existing code)
+- Follow-up: T-014 review; the compose `frontend` service is in T-011 (blocked at the time)
+
+### 2026-11-14 · frontend-developer · T-021
+- Work: KI-018 fix — resolver 127.0.0.11 + `proxy_pass $api_upstream$request_uri`
+- Files: `frontend/nginx.conf`
+- Deliverables: the file above
+- Verification: `npm run build` passed (as reported). `nginx -t` and runtime not run
+- Issues found: none
+- Follow-up: T-023 review
+
+### 2026-12-18 · frontend-developer · T-068
+- Did: frontend/Dockerfile:10 `nginx-unprivileged:1.28.0-alpine` → `1.30.6-alpine` (newest stable unprivileged tag; mainline 1.31.7 same patch level). nginx.conf unchanged. Ran the T-012/T-021 runtime checks on throwaway `t045-*` containers, then removed them.
+- Verification: `npm run build` OK; `docker build` OK; `nginx -t` OK, `nginx/1.30.6`; standalone (no api): uid 101, :8080, `/` 200, SPA route same body 200, `/api/*` 502 and nginx stays up; on the stack network `/api/v1/auth/me` 401 from the live api. PM re-ran build + `nginx -t` + `id -u` = 101.
+- Open: 1.30.6 lacks the 1.30.7–1.30.9 advisories (incl. the resolver use-after-free, which applies to our `resolver` line). `nginxinc/nginx-unprivileged` has no 1.30.9 yet; official `nginx:1.30.9-alpine` exists (PM checked Docker Hub). Stack containers were recreated by someone else during the run.
+- Cost: 47823 tokens, 11 tool uses, 140 s
+
+### 2026-12-18 · backend-code-reviewer · T-069
+- Did: backend security audit → CR-025 CHANGES_REQUESTED; KI-100..107. High: no per-user ownership on collections/documents/tool search (KI-100), no content size cap or rate limit (KI-101). Medium: public /docs,/openapi,/metrics (KI-102), pip-audit 160 advisories in 18 pkgs incl. authlib/starlette/cryptography/aiohttp/urllib3 (KI-103), `email_verified` unchecked (KI-104), cookie flags (KI-105). Low: plaintext session tokens + no purge/PKCE (KI-106), raw tool errors to LLM, http arXiv (KI-107).
+- Verification: code review + curl to live api for /docs,/metrics and CORS preflight; pip-audit run; git history secret scan clean; image runs uid 10001. No exploit against live data.
+- Cost: 90232 tokens, 17 tool uses, 126 s
+
+### 2026-12-18 · frontend-code-reviewer · T-070
+- Did: SPA + nginx security audit → CR-026 PASS_WITH_NOTES; KI-110..114. Medium: no security headers (KI-110), react-router 7.17.0 high advisory (SSR/open-redirect, not reachable; KI-111). Low: server_tokens, XFF/Host forwarding (KI-112), 21 dev-tree advisories incl. vite dev-server RCE not shipped (KI-113), SESSION_COOKIE_SECURE (KI-114 = KI-105).
+- Verification: static read + `npm audit` (prod and full); dist has 0 .map files. No running-container `curl -I`.
+- Cost: 43558 tokens, 5 tool uses, 145 s
+
+### 2026-12-18 · system-architect · T-071
+- Did: compose/network exposure audit; D-019 PROPOSED (D-017/D-018 already taken). PM recorded KI-120..129. Critical: Kafka PLAINTEXT on 0.0.0.0, Kafka UI no login + unmaintained, Redis 4-char pw. High: Redis Insight no login, Grafana admin/admin, weak Postgres/Qdrant secrets on 0.0.0.0, plain-HTTP app (remote Google OAuth impossible). Options: loopback + `ssh -L` (recommended), Tailscale, TLS reverse proxy; app shape A (SSH-only) / B (Tailscale serve) / C (public Caddy+domain).
+- Verification: probes against the local stack only (`/api/clusters` 200, `/api/databases` 200, Qdrant no-key 401, api /docs /metrics 200); secret lengths only, values not printed. No compose edits.
+- Cost: 67372 tokens, 19 tool uses, 214 s
+
+### 2026-12-18 · frontend-code-reviewer · T-075 (review T-068)
+- Did: CR-027 PASS_WITH_NOTES on Dockerfile:10 bump. Recommends keeping `nginx-unprivileged:1.30.6-alpine` and bumping to 1.30.9 when published rather than hand-rolling non-root on official `nginx:1.30.9-alpine`; resolver UAF exposure low (Docker embedded DNS). Node build stage 24.8.0 behind 24.24.0 (build-only, non-blocking).
+- Verification: diff read; `docker run nginx:1.30.9-alpine nginx -v` = 1.30.9; relied on dev + PM runtime runs.
+- Cost: 35127 tokens, 2 tool uses, 50 s
+
+### 2026-12-18 · frontend-developer · T-073
+- Did: new frontend/security-headers.conf (CSP `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https://*.googleusercontent.com; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'`, nosniff, Referrer-Policy, Permissions-Policy, all `always`) included in `/assets/`, `= /index.html`, `/`; COPY in Dockerfile:12; `server_tokens off`; `X-Forwarded-For $remote_addr`; react-router-dom 7.18.8; `npm audit fix` (vite 8.0.12→8.4.4; transitive dev majors file-entry-cache/flat-cache/keyv/minimatch).
+- Verification: build+lint OK; docker build + `nginx -t` OK; `curl -sI` on /, /index.html, /assets/*.js, SPA route, 404 → all headers, no version; /api 401 via proxy; Playwright /login no CSP violations. PM re-run build+lint OK, `npm audit` 0. Logged-in page with avatar not tested.
+- Cost: 50777 tokens, 18 tool uses, 259 s
+
+### 2026-12-18 · frontend-code-reviewer · T-077 (review T-073)
+- Did: CR-028 PASS_WITH_NOTES. CSP traced safe for logged-in pages (no inline styles/scripts, markdown img = alt text, avatar host covered, only same-origin fetch). Prod lockfile change only react-router(-dom) 7.18.8 + set-cookie-parser 2.7.3. KI-115 (XFF/real_ip once behind a D-019 proxy), KI-116 (/api responses lack nosniff).
+- Verification: code + dist trace; no logged-in browser run; relied on PM build+lint.
+- Cost: 46459 tokens, 5 tool uses, 40 s
+
+### 2026-12-18 · backend-developer · T-074
+- Did: KI-101 `INGEST_CONTENT_MAX_CHARS`=250,000 → 422 (config.py:30-34, requests.py:88-89; lowered from brief's ~5M because the whole text is one Kafka message, producer cap 1 MiB); KI-104 `email_verified` must be True → 403 `EmailNotVerifiedError`; KI-105 `oauth_state` max_age 600; KI-102 `API_DOCS_ENABLED` (default true) → openapi_url=None; KI-103 uv.lock: authlib 1.9.12, joserfc 1.8.0, starlette 1.10.0, cryptography 51.0.1, aiohttp 3.14.5, urllib3 2.8.1 + others; langgraph-sdk held at 0.4.15 (0.4.16+ adds new native dep meteorjson). ARCHITECTURE.md config + API_CONTRACTS updated.
+- Verification: TDD +9 tests; pytest 163 passed; ruff check + format clean (dev and PM re-run, dummy env). pip-audit 160 advisories/18 pkgs → 46/2 (pillow needs fastembed 0.10 — skipped, may change embeddings; orjson no fix). authlib 1.9 `authorize_access_token` callback not exercised.
+- Cost: 100346 tokens, 50 tool uses, 813 s
+
+### 2026-12-18 · backend-code-reviewer · T-078 (review T-074)
+- Did: CR-029 PASS_WITH_NOTES. KI-102/104/065 correct; fastapi 0.136.3 + starlette 1.10.0 + Authlib 1.9.12 pairing OK (httpx2 in lock). KI-130: 250k control chars serialize to 1.5 MB → passes 422 check, publish fails → 500; KI-131: status row created before publish → orphan pending row; KI-132: 403 unverified-email shown as raw JSON on the callback.
+- Verification: code + venv metadata + measured serialization; no real Google callback; relied on PM pytest/ruff.
+- Cost: 49221 tokens, 12 tool uses, 47 s
+
+### 2026-12-18 · frontend-developer · T-079
+- Did: Dockerfile:2 `node:24.24.0-alpine`; nginx.conf:23-24 `X-Content-Type-Options nosniff always` in `/api/` (backend sends none); ARCHITECTURE.md:67 headers/server_tokens/XFF note.
+- Verification: build + lint OK; docker build + `nginx -t` OK; t056 container on stack network: GET /api/v1/auth/me 401 with exactly one nosniff, / 200 with CSP. Container/image removed.
+- Cost: 38515 tokens, 5 tool uses, 55 s
+
+### 2026-12-18 · frontend-code-reviewer · T-082 (review T-079)
+- Did: CR-030 PASS; KI-116 fully fixed (one nosniff on /api, no inheritance loss); ARCHITECTURE.md:67 accurate.
+- Verification: diff read; relied on dev build/lint/docker evidence.
+- Cost: 35483 tokens, 3 tool uses, 17 s
+
+### 2026-12-18 · backend-developer · T-080
+- Did: KI-130 document_service.py:62-80 builds+serializes the event before `create()`; over `KAFKA_MAX_REQUEST_SIZE_BYTES` (1,048,576, new constant used by producer and check via `exceeds_max_request_size`, kafka_client.py:13,34) → 422 `DocumentTooLargeError`. KI-131 document_service.py:90-104 publish failure logs, deletes the row, re-raises (500). API_CONTRACTS documents row updated.
+- Verification: TDD +3 service tests (2 failed first); pytest 166 passed; ruff check + format clean (dev and PM re-run, dummy env).
+- Open: endpoint docstring lacks the new 422; config.py:30-33 comment still says 4 bytes/char worst case.
+- Cost: 64748 tokens, 15 tool uses, 146 s
+
+### 2026-12-18 · backend-code-reviewer · T-081 (review T-080)
+- Did: CR-031 PASS_WITH_NOTES; KI-130/131 fixed (size calc matches aiokafka `estimate_size_in_bytes`, broker cap above it; create commits before publish, delete on same session OK). KI-133 Minor: unguarded cleanup, CancelledError skips delete, timeout-after-write deletes row (worker tolerates). KI-134/135 doc-comment leftovers.
+- Verification: code trace incl. aiokafka source; no broker run; relied on PM pytest/ruff.
+- Cost: 48846 tokens, 6 tool uses, 38 s
+
+### 2026-12-18 · backend-code-reviewer · T-072
+- Did: image inventory + `docker scout cves` on all compose/Dockerfile images and the two locally built ones; recorded by PM as KI-136 (all images have fixable C/H; grafana 12.0.0 worst 28/109) and KI-137 (running frontend still nginx 1.28.0). Recommended pins = running versions (postgres 18.4→18.7, redis 8.8.0 digest, qdrant v1.18.3, kafka 4.3.2, redisinsight 3.12.0 unverified), kafbat/kafka-ui v1.5.1 replaces abandoned provectuslabs v0.7.2.
+- Verification: docker scout without login; recommended tags not rescanned; cadvisor/postgres-exporter tags not queried.
+- Cost: 50013 tokens, 14 tool uses, 1335 s
+
+### 2026-12-18 · backend-developer · T-083
+- Did: pinned all compose images (system: postgres 18.7, redis 8.8.6, redisinsight 3.4.2→3.12.0, qdrant v1.18.3, kafka 4.3.2, kafka-ui v0.7.2 same digest; monitoring: prometheus v3.17.0, grafana 12.4.17, loki 3.6.23, alloy v1.19.2, postgres-exporter v0.21.1, redis_exporter v1.89.0, kafka-exporter v1.12.0, cadvisor v0.55.1, node-exporter v1.13.1); backend base `uv:0.14.0-python3.13-trixie-slim`.
+- Verification: `compose config -q` on 3 files (scratch copies with empty env files — none in worktree); all 16 pulls; promtool SUCCESS; `loki -verify-config` + `alloy validate` exit 0; throwaway containers of postgres/redis/qdrant/kafka/redisinsight/kafka-exporter answered; backend image build, uid 10001, imports main + ingest_worker. Scout C+H postgres 87→46, redis 39→6, uv 67→17, grafana 149→19. Running stack untouched. Grafana provisioning + live exporter scrapes not run.
+- Open: postgres-exporter `DATA_SOURCE_URI` deprecated (removed in v0.22, use `--datasource.uri`); RedisInsight volume upgrade is one-way.
+- Cost: 73032 tokens, 27 tool uses, 625 s
+
+### 2026-12-18 · backend-code-reviewer · T-084 (review T-083)
+- Did: CR-032 PASS_WITH_NOTES. PG18 mount layout OK, prometheus.yml has nothing removed in 3.17, grafana provisioning trivially compatible, trixie wheels OK. KI-138 postgres-exporter DATA_SOURCE_URI deprecated (ran v0.21.1 throwaway), KI-139 kafka-exporter `--kafka.version=3.9.0` vs broker 4.3.2 (pre-existing).
+- Verification: config/release-note read + one throwaway container; no live scrapes, no RedisInsight 3.12 on the old volume.
+- Cost: 44083 tokens, 5 tool uses, 40 s
+
+### 2026-12-18 · pm · T-068..T-084 close-out
+- Did: final re-runs on the whole tree.
+- Verification: compose config -q system/service/monitoring OK (scratch copies with empty env files); frontend `npm run build` + `npm run lint` OK; `docker build frontend` → `nginx -t` OK, uid 101, nginx/1.30.6; backend pytest 166 passed, ruff check + format clean (after T-080; T-083 changed no Python).
+- Cost: n/a

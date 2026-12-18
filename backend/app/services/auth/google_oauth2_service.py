@@ -7,6 +7,7 @@ from starlette.responses import RedirectResponse
 
 from core.config import config
 from core.oauth import oauth
+from exceptions.auth import EmailNotVerifiedError
 from repositories import AuthRepository
 from services.auth.auth_service import AuthSession, AuthService
 
@@ -42,12 +43,21 @@ class GoogleOAuth2Service(AuthService):
 
         Returns:
             AuthSession: 생성된 세션 토큰과 사용자 정보
+
+        Raises:
+            EmailNotVerifiedError: 구글 계정 이메일이 인증되지 않은 경우
         """
         token = await oauth.google.authorize_access_token(request)
         # OpenID Connect: userinfo is parsed from the verified ID token.
         userinfo = token.get("userinfo")
         if userinfo is None:
             userinfo = await oauth.google.userinfo(token=token)
+        # 미인증 이메일 클레임은 신뢰하지 않는다(문자열 "true" 등도 거부, 엄격히 True만 허용).
+        if userinfo.get("email_verified") is not True:
+            raise EmailNotVerifiedError(
+                message=EmailNotVerifiedError.response_message,
+                code_path="google_oauth2_service-callback-error",
+            )
 
         user = await self._auth_repository.upsert_user(
             db,

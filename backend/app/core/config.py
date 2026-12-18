@@ -27,6 +27,11 @@ class Config(BaseSettings):
     # Kafka
     KAFKA_BOOTSTRAP_SERVERS: str = "localhost:9092"
     INGEST_MAX_RETRIES: int = 3
+    # 문서 업로드 본문(content) 최대 글자 수. 원문 전체가 documents.uploaded 이벤트 1건에
+    # 실리므로 Kafka 기본 메시지 상한(1 MiB)에 맞춘다: UTF-8 최악 4바이트/글자 x 250,000
+    # = 1,000,000바이트 + 메타데이터. 상한을 올리려면 프로듀서 max_request_size와 브로커
+    # message.max.bytes도 함께 올려야 한다.
+    INGEST_CONTENT_MAX_CHARS: int = 250_000
 
     # Google OAuth
     GOOGLE_CLIENT_ID: str
@@ -38,6 +43,10 @@ class Config(BaseSettings):
     SESSION_COOKIE_NAME: str = "session"
     SESSION_TTL_SECONDS: int = 60 * 60 * 24 * 14  # 14 days
     SESSION_COOKIE_SECURE: bool = False  # set True behind HTTPS
+
+    # API 문서(/docs, /redoc, /openapi.json) 노출 여부. 개발 기본값 True,
+    # 외부에 노출되는 서버에서는 False로 설정해 API 표면을 숨긴다.
+    API_DOCS_ENABLED: bool = True
 
     # Frontend
     FRONTEND_URL: str = "http://localhost:5173"

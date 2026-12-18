@@ -1,6 +1,8 @@
 from enum import Enum
 from pydantic import BaseModel, Field, model_validator
 
+from core.config import config
+
 
 ### Qdrant
 class Distance(str, Enum):
@@ -83,7 +85,8 @@ class UpdateQdrantCollectionRequest(BaseModel):
 ### Documents (ingestion)
 class IngestDocumentRequest(BaseModel):
     filename: str = Field(..., min_length=1, max_length=255)
-    content: str = Field(..., min_length=1)
+    # 상한은 Kafka 메시지 크기 기준(core/config.py INGEST_CONTENT_MAX_CHARS). 초과 시 422.
+    content: str = Field(..., min_length=1, max_length=config.INGEST_CONTENT_MAX_CHARS)
 
 
 ### Chat

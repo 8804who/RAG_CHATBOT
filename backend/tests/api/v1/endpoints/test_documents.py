@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi.testclient import TestClient
 
+from core.config import config
 from dependencies.auth import get_current_user
 from dependencies.db import get_db_session
 from dependencies.services import get_document_service
@@ -100,6 +101,48 @@ def test_ingest_document_failed_with_empty_content(client, document_service):
         - 422 요청 검증 실패, accept_upload 호출 없음
     """
     response = client.post(_UPLOAD_URL, json={"filename": "a.txt", "content": ""})
+
+    assert response.status_code == 422
+    document_service.accept_upload.assert_not_awaited()
+
+
+def test_ingest_document_success_with_content_at_max_length(client, document_service):
+    """
+    문서 업로드 접수(성공) - 본문 길이가 상한과 같음
+
+    입력 데이터
+        - content 길이 = INGEST_CONTENT_MAX_CHARS
+
+    예상 출력 데이터
+        - 202, accept_upload 1회 호출
+    """
+    document_service.accept_upload.return_value = DocumentProgressStatus(
+        document_id="d1", status="UPLOADED"
+    )
+    body = {"filename": "a.txt", "content": "a" * config.INGEST_CONTENT_MAX_CHARS}
+
+    response = client.post(_UPLOAD_URL, json=body)
+
+    assert response.status_code == 202
+    document_service.accept_upload.assert_awaited_once()
+
+
+def test_ingest_document_failed_with_content_over_max_length(client, document_service):
+    """
+    문서 업로드 접수(실패) - 본문 길이가 상한 초과
+
+    입력 데이터
+        - content 길이 = INGEST_CONTENT_MAX_CHARS + 1
+
+    예상 출력 데이터
+        - 422, 서비스(상태 레코드·Kafka 발행) 호출 없음
+    """
+    body = {
+        "filename": "a.txt",
+        "content": "a" * (config.INGEST_CONTENT_MAX_CHARS + 1),
+    }
+
+    response = client.post(_UPLOAD_URL, json=body)
 
     assert response.status_code == 422
     document_service.accept_upload.assert_not_awaited()

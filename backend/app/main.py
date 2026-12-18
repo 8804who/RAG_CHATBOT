@@ -9,7 +9,12 @@ from starlette.middleware.sessions import SessionMiddleware
 from api.v1.router import router as api_v1_router
 from clients import ensure_topics
 from core.config import config
-from core.constants import METRICS_PATH
+from core.constants import (
+    METRICS_PATH,
+    OPENAPI_PATH,
+    OAUTH_STATE_COOKIE_MAX_AGE_SECONDS,
+    OAUTH_STATE_COOKIE_NAME,
+)
 from core.logging_config import configure_logging
 from core.model_config.pricing_config import default_pricing_rows
 from dependencies.clients import (
@@ -62,7 +67,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         yield
 
 
-app = FastAPI(title="RAG Chatbot API", lifespan=lifespan)
+# openapi_url=None이면 FastAPI가 /docs·/redoc도 등록하지 않는다(API_DOCS_ENABLED=False).
+app = FastAPI(
+    title="RAG Chatbot API",
+    lifespan=lifespan,
+    openapi_url=OPENAPI_PATH if config.API_DOCS_ENABLED else None,
+)
 
 register_exception_handlers(app)
 
@@ -77,7 +87,8 @@ app.add_middleware(
 app.add_middleware(
     SessionMiddleware,
     secret_key=config.SESSION_SECRET,
-    session_cookie="oauth_state",
+    session_cookie=OAUTH_STATE_COOKIE_NAME,
+    max_age=OAUTH_STATE_COOKIE_MAX_AGE_SECONDS,
 )
 
 # Starlette는 add_middleware를 리스트 앞쪽에 삽입하므로, 가장 바깥쪽(요청 전체
